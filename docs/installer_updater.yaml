@@ -298,6 +298,7 @@ rules:
   - apiGroups:
       - dakr.devzero.io
     resources:
+      - workloadoptimizationpolicies
       - workloadrecommendations
       - workloadrules
     verbs:

@@ -1,9 +1,10 @@
 # ==========================================
-# LEADER ELECTION AND BOOTSTRAP PERMISSIONS
+# NAMESPACED WRITE PERMISSIONS
 # ==========================================
-# This role contains permissions needed for:
-# 1. Controller leader election coordination
-# 2. Metrics server bootstrap installation (entrypoint.sh)
+# zxporter's only write permissions on the API server. All of them are
+# namespaced to the release namespace, and all but two (Lease create, Event
+# create/patch) are limited to named objects. The ClusterRole below is
+# read-only. Keep in step with config/rbac/leader_election_role.yaml.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -20,20 +21,25 @@ metadata:
   name: devzero-zxporter-leader-election-role
   namespace: {{ .Release.Namespace }}
 rules:
-  # Leader election coordination
+  # Leader election (controller-runtime LeaseLock). RBAC cannot limit create to
+  # a name, so create is namespace-wide; read and renew are limited to
+  # zxporter's own Lease (LeaderElectionID in cmd/main.go).
   - apiGroups:
       - coordination.k8s.io
     resources:
       - leases
     verbs:
-      - get
-      - list
-      - watch
       - create
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - 055ced15.devzero.io
+    verbs:
+      - get
       - update
-      - patch
-      - delete
-  # Event creation for leader election
+  # Leader-election Events.
   - apiGroups:
       - ""
     resources:
@@ -41,41 +47,11 @@ rules:
     verbs:
       - create
       - patch
-  # ConfigMap access for token persistence and general config
-  - apiGroups:
-      - ""
-    resources:
-      - configmaps
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - update
-      - patch
-      - delete
 {{- if .Values.zxporter.useSecretForToken }}
-  # Secret access for cluster token persistence when useSecretForToken is enabled
-  
-  # General Secret create permission (needed to create runtime token secret)
-  - apiGroups:
-      - ""
-    resources:
-      - secrets
-    verbs:
-      - create
-  
-  # Read-only access to credentials Secret (user-provided PAT/CLUSTER tokens)
-  - apiGroups:
-      - ""
-    resourceNames:
-      - {{ .Values.zxporter.tokenCredentialsSecretName }}
-    resources:
-      - secrets
-    verbs:
-      - get
-  
-  # Read/write access to runtime token Secret (exchanged tokens)
+  # The cluster token zxporter stores after a PAT exchange or re-registration.
+  # The chart creates this Secret (secret.yaml), so zxporter needs no create.
+  # The credentials Secret is read by the kubelet through secretKeyRef, not by
+  # zxporter, so it is not granted here.
   - apiGroups:
       - ""
     resourceNames:
@@ -84,7 +60,18 @@ rules:
       - secrets
     verbs:
       - get
-      - patch
+      - update
+{{- else }}
+  # ConfigMap token storage (useSecretForToken=false): zxporter writes the
+  # cluster token into its own env ConfigMap, which the chart creates.
+  - apiGroups:
+      - ""
+    resourceNames:
+      - {{ .Values.zxporter.tokenConfigMapName }}
+    resources:
+      - configmaps
+    verbs:
+      - get
       - update
 {{- end }}
 ---
@@ -153,12 +140,15 @@ rules:
       - get
 ---
 # ==========================================
-# MAIN CLUSTER ROLE - COMPREHENSIVE PERMISSIONS
+# MAIN CLUSTER ROLE - READ-ONLY
 # ==========================================
-# This ClusterRole contains all permissions needed for:
-# 1. Metrics server bootstrap installation (entrypoint.sh phase)
-# 2. Runtime monitoring and data collection
-# 3. Optional third-party resource monitoring
+# Every rule here is get/list/watch (or get). zxporter's writes live in the
+# namespaced Role above. Keep in step with the kubebuilder markers in
+# internal/controller/collectionpolicy_controller.go (config/rbac/role.yaml).
+#
+# Not granted, on purpose: Secrets at cluster scope, and any write on
+# Deployments, Services, ServiceAccounts, RBAC objects or APIServices (those
+# served a metrics-server bootstrap that no longer exists).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -172,46 +162,25 @@ metadata:
   {{- end }}
   name: devzero-zxporter-manager-role
 rules:
-# ==========================================
-# BOOTSTRAP PERMISSIONS (entrypoint.sh)
-# ==========================================
-# ServiceAccount creation for metrics server
+# Inventory: ServiceAccounts, Services, Deployments and RBAC objects are read
+# by their collectors.
 - apiGroups:
   - ""
   resources:
   - serviceaccounts
-  verbs:
-  - create
-  - get
-  - list
-  - update
-  - patch
-  - watch
-# Service creation for metrics server
-- apiGroups:
-  - ""
-  resources:
   - services
   verbs:
-  - create
   - get
   - list
-  - update
-  - patch
   - watch
-# Deployment creation for metrics server
 - apiGroups:
   - apps
   resources:
   - deployments
   verbs:
-  - create
   - get
   - list
-  - update
-  - patch
   - watch
-# RBAC creation for metrics server
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:
@@ -219,37 +188,26 @@ rules:
   - clusterroles
   - rolebindings
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
-# APIService registration for metrics server
-- apiGroups:
-  - apiregistration.k8s.io
-  resources:
-  - apiservices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-
-# ==========================================
-# RUNTIME MONITORING PERMISSIONS
-# ==========================================
-# ConfigMap access for token persistence (UPDATE permission)
+# ConfigMaps: only the ConfigMaps collectors read, by name. Never a
+# cluster-wide read. kubeadm-config (API endpoint), cluster-autoscaler-status
+# (Cluster Autoscaler status) and the NVIDIA mig-parted config (MIG layout).
+# The list/watch requests carry a metadata.name field selector, which lets RBAC
+# authorize them against resourceNames.
 - apiGroups:
   - ""
   resources:
   - configmaps
+  resourceNames:
+  - kubeadm-config
+  - cluster-autoscaler-status
+  - {{ .Values.zxporter.migPartedConfigMapName | default "default-mig-parted-config" }}
   verbs:
   - get
   - list
   - watch
-  - update
 # Core Kubernetes resources (READ-ONLY monitoring)
 - apiGroups:
   - ""
@@ -268,13 +226,11 @@ rules:
   - get
   - list
   - watch
+# Kubelet Summary API (/stats/summary) fallback for nodes without a nodemon pod.
 - apiGroups:
   - ""
   resources:
-  - nodes/metrics
   - nodes/proxy
-  - nodes/status
-  - pods/status
   verbs:
   - get
 # SchedulerMetricsCollector (issue #10055): read-only access to the single named
@@ -298,17 +254,7 @@ rules:
   - get
   - list
   - watch
-- apiGroups:
-  - apiregistration.k8s.io
-  resources:
-  - apiservices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-# Apps resources (READ-ONLY monitoring - note: deployments already has write perms above for bootstrap)
+# Apps resources (READ-ONLY monitoring)
 - apiGroups:
   - apps
   resources:
@@ -484,32 +430,15 @@ rules:
   - get
   - list
   - watch
+# CollectionPolicy CRD: read only. zxporter never writes one or its status.
 - apiGroups:
   - devzero.io
   resources:
   - collectionpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/status
-  verbs:
-  - get
-  - patch
-  - update
 # ==========================================
 # OPTIONAL THIRD-PARTY RESOURCES
 # ==========================================
@@ -612,6 +541,7 @@ rules:
   - dakr.devzero.io
   resources:
   - workloadrules
+  - workloadoptimizationpolicies
   verbs:
   - get
   - list
@@ -651,7 +581,7 @@ rules:
   - get
   - list
   - watch
-# RBAC monitoring (READ-ONLY - write permissions declared above for bootstrap)
+# RBAC monitoring (READ-ONLY)
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:
