@@ -101,7 +101,7 @@ from `values.yaml` and `README.md.gotmpl`; edit those and run
 | zxporter-nodemon.priorityClass.create | bool | `false` |  |
 | zxporter.clusterId | string | `""` |  |
 | zxporter.clusterToken | string | `""` |  |
-| zxporter.dakrUrl | string | `"https://dakr.devzero.io"` |  |
+| zxporter.dakrUrl | string | `""` (renders `https://dakr.devzero.io` when `global.dakrUrl` is empty too) | dakr endpoint zxporter reports to. Set: wins over `global.dakrUrl`. Empty: `global.dakrUrl`, else DevZero's hosted dakr. Leave it empty in values files so the global (the dz-platform umbrella sets it) applies. |
 | zxporter.disableGPUMetrics | string | `""` |  |
 | zxporter.envVarCollection | string | `"enabled"` |  |
 | zxporter.existingSecret.clusterTokenKey | string | `"CLUSTER_TOKEN"` |  |

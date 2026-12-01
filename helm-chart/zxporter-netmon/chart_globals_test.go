@@ -25,8 +25,9 @@ func netmonDakrURL(t *testing.T, args ...string) (string, bool) {
 	return "", false
 }
 
-// global.dakrUrl from the dz-platform umbrella wins over config.dakrUrl; with
-// neither set, netmon keeps reading DAKR_URL from zxporter's ConfigMap.
+// An explicit config.dakrUrl wins over global.dakrUrl from the dz-platform
+// umbrella, which applies only while config.dakrUrl is empty; with neither
+// set, netmon keeps reading DAKR_URL from zxporter's ConfigMap.
 func TestGlobalDakrURL(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -36,7 +37,7 @@ func TestGlobalDakrURL(t *testing.T) {
 	}{
 		{"neither set", nil, "", false},
 		{"chart value", charttest.Set("config.dakrUrl=https://own.example"), "https://own.example", true},
-		{"global wins", charttest.Set("config.dakrUrl=https://own.example", "global.dakrUrl=https://dakr.example"), "https://dakr.example", true},
+		{"both: the chart value wins", charttest.Set("config.dakrUrl=https://own.example", "global.dakrUrl=https://dakr.example"), "https://own.example", true},
 		{"global alone", charttest.Set("global.dakrUrl=https://dakr.example"), "https://dakr.example", true},
 		{"empty global keeps the chart value", charttest.Set("config.dakrUrl=https://own.example", "global.dakrUrl="), "https://own.example", true},
 	} {

@@ -29,7 +29,7 @@ podAnnotations: {}
 # The following fields MUST be configured before deployment:
 # 1. zxporter.clusterToken OR zxporter.patToken (at least one required)
 # 2. zxporter.kubeContextName - unique identifier for your cluster (or
-#    global.clusterName, which takes precedence when set)
+#    global.clusterName, which applies while kubeContextName is empty)
 # 3. global.k8sProvider - one of: aws, gcp, azure, oci, other
 #
 # For production deployments, we recommend using patToken for automatic token exchange.
@@ -38,14 +38,17 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.1.29"
+  tag: "v0.3.0"
 # -- Pull secrets for the controller pod, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
 # ZXPorter configuration
 zxporter:
-  # global.dakrUrl, when set (the dz-platform umbrella sets it), takes precedence.
-  dakrUrl: "https://dakr.devzero.io"
+  # -- dakr endpoint zxporter reports to. Set: wins over `global.dakrUrl`.
+  # Empty: `global.dakrUrl`, else DevZero's hosted dakr. Leave it empty in
+  # values files so the global (the dz-platform umbrella sets it) applies.
+  # @default -- `""` (renders `https://dakr.devzero.io` when `global.dakrUrl` is empty too)
+  dakrUrl: ""
   targetNamespaces: ""
   # Cluster token for authentication with the DevZero platform
   # Required: Either clusterToken or patToken must be provided
@@ -64,8 +67,8 @@ zxporter:
   #   - AKS: "my-aks-cluster"
   #   - OCI: "ocid1.cluster.oc1.iad.aaaaaaaa..."
   #   - Other: "production-cluster" or "staging-cluster"
-  # global.clusterName, when set (the dz-platform umbrella sets it), takes
-  # precedence and satisfies this requirement.
+  # Set, it wins over global.clusterName; empty, global.clusterName (the
+  # dz-platform umbrella sets it) applies and satisfies this requirement.
   kubeContextName: ""
   # Existing DevZero cluster ID to attach this install to. Leave empty: a
   # re-install finds its cluster by the kube-system namespace UID. Set it only to

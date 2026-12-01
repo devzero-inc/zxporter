@@ -263,8 +263,8 @@ func optionalWalk(walk func(ctx context.Context, emit func([]*gen.SnapshotEntry)
 //     Secret per release revision) would crowd out the types that do have
 //     refresh handlers and appear later in the source order.
 //
-// Secrets additionally cannot be listed at all: the manager ClusterRole grants
-// only resourceName-scoped access to the agent's own token Secret, by design.
+// Secrets additionally cannot be listed at all: zxporter holds no cluster-scoped
+// Secret grant, only get/update on its own token Secret in its own namespace, by design.
 // A list verb cannot be narrowed to metadata — PartialObjectMetadata is a
 // response projection applied after authorization, so listing secret metadata
 // demands the same permission as reading every secret value in the cluster.
