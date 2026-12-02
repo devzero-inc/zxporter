@@ -39,7 +39,8 @@ so local template names stay conventional:
 | `devzero-common.image` | `<registry>/<repository>:<tag>` (registry ← `global.imageRegistry`→`image.registry`; tag ← `image.tag`→`.Chart.AppVersion`) | `image: {{ include ... }}` |
 | `devzero-common.imageRef` | a full image reference with its registry host replaced by `global.imageRegistry`, keeping the path, tag and digest (`registry.k8s.io/pause:3.9` → `<global>/pause:3.9`, `alpine:3.19` → `<global>/library/alpine:3.19`); the input unchanged when the global is empty. For charts that build references from many keys rather than one `image` object. Tests: `tools/chartlibtest` | `image: {{ include ... (dict "ref" $ref "global" .Values.global) \| quote }}` |
 | `devzero-common.imagePullSecrets` | merged `global.imagePullSecrets` + `image.pullSecrets` block, deduped by name (accepts `["name"]` and `[{name: ...}]`, and dedupes across the two shapes) | `{{- include ... \| nindent 6 }}` |
-| `devzero-common.clusterName` / `.dakrUrl` / `.k8sProvider` | `global.clusterName` / `global.dakrUrl` / `global.k8sProvider` when set, else the chart's own value (the umbrella sets each once for every component; a standalone install keeps its own key) | `{{ include "devzero-common.dakrUrl" (list . .Values.dakrUrl) \| quote }}` |
+| `devzero-common.clusterName` / `.dakrUrl` / `.k8sProvider` | the chart's own value when set, else `global.clusterName` / `global.dakrUrl` / `global.k8sProvider` when set, else the optional built-in default (third list element), else empty. An explicit component value wins over the umbrella-wide global, so the chart's values.yaml must leave the key empty and pass its default here instead: a values.yaml default would shadow the global. Tests: `tools/chartlibtest` | `{{ include "devzero-common.dakrUrl" (list . .Values.dakrUrl "https://dakr.devzero.io") \| quote }}` |
+| `devzero-common.customCA.env` / `.volumeMount` / `.volume` | for `global.customCA` (a ConfigMap or Secret name, and `key`, default `ca.crt`): an `SSL_CERT_DIR=/etc/ssl/certs:/etc/devzero/custom-ca` env entry, the read-only mount at `/etc/devzero/custom-ca` and the volume, each a YAML list item; nothing when no CA is set. Fails when both names are set. Tests: `tools/chartlibtest` | `{{- with include "devzero-common.customCA.env" . }}{{ . \| nindent 12 }}{{- end }}` |
 | `devzero-common.resources` | `.Values.resources`, else a conservative default | `resources: {{- include ... \| nindent 12 }}` |
 | `devzero-common.telemetry` | OTLP env vars from `global.telemetry.otlp` (empty when disabled) | container `env:` |
 | `devzero-common.serviceAccount` / `.serviceAccount.name` | ServiceAccount object / resolved name | `templates/serviceaccount.yaml`, `serviceAccountName:` |
@@ -49,9 +50,13 @@ so local template names stay conventional:
 `global.*` keys are the umbrella pass-through surface (D5): the platform umbrella
 fans `global.imageRegistry`, `global.imagePullSecrets`, `global.telemetry`,
 `global.tls`, `global.commonLabels`, and the cluster identity
-(`global.clusterName`, `global.dakrUrl`, `global.k8sProvider`) into every
+(`global.clusterName`, `global.dakrUrl`, `global.k8sProvider`) and `global.customCA` into every
 subchart automatically. A component honours a key only once its chart calls
-the matching helper.
+the matching helper. Where a component has its own key for the same setting,
+that key wins when set and the global applies only while it is empty, so a
+chart never defaults such a key in values.yaml. `global.imageRegistry` is the
+exception: it is a mirror that moves every image, so it replaces the host of
+every image reference, component registries included.
 
 ## Values contract (enforced by `just chart-lint`)
 

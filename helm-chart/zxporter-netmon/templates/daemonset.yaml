@@ -71,6 +71,7 @@ spec:
             {{- end }}
             - name: FLUSH_INTERVAL
               value: {{ .Values.config.exportInterval | quote }}
+            {{- with include "devzero-common.customCA.env" . }}{{ . | nindent 12 }}{{- end }}
           args:
             - "-collector-mode={{ .Values.config.collectorMode }}"
             - "-metrics-bind-address=:{{ .Values.config.containerPort }}"
@@ -97,6 +98,7 @@ spec:
             - name: zxporter-config
               mountPath: /etc/zxporter
               readOnly: true
+            {{- with include "devzero-common.customCA.volumeMount" . }}{{ . | nindent 12 }}{{- end }}
             {{- if eq .Values.config.collectorMode "cilium" }}
             - name: bpf-maps
               mountPath: /sys/fs/bpf
@@ -107,6 +109,7 @@ spec:
           configMap:
             name: {{ .Values.config.mainConfigMapName }}
             optional: true
+        {{- with include "devzero-common.customCA.volume" . }}{{ . | nindent 8 }}{{- end }}
         {{- if eq .Values.config.collectorMode "cilium" }}
         - name: bpf-maps
           hostPath:
