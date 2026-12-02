@@ -201,7 +201,7 @@ grep "namespace:" /tmp/new-zxporter.yaml | sort -u
 
 **3b: Adjust zxporter resource requests based on cluster size:**
 
-The default resource requests (`cpu: 200m`, `memory: 128Mi`) are for small clusters. For larger clusters, zxporter processes more pods/nodes per cycle and needs more resources. Check your cluster size and adjust:
+The default resource requests (`cpu: 200m`, `memory: 512Mi`, no limit) cover most clusters. zxporter's memory grows with the number of nodes it watches: across production clusters the median peak is ~240Mi up to 10 nodes, ~1.4Gi at 50-100 nodes and ~5.6Gi past 100. Check your cluster size and adjust:
 
 ```bash
 echo "Cluster size:"
@@ -211,16 +211,18 @@ echo "  Pods:  $(kubectl get pods -A --no-headers | wc -l)"
 
 Use this table to pick the right resources:
 
-| Cluster Size | Nodes | Pods | CPU Request | Memory Request | CPU Limit | Memory Limit |
-|---|---|---|---|---|---|---|
-| **Small** | 1-10 | < 100 | 100m | 128Mi | 200m | 256Mi |
-| **Medium** | 10-50 | 100-500 | 200m | 256Mi | 400m | 512Mi |
-| **Large** | 50-200 | 500-2000 | 300m | 512Mi | 600m | 1Gi |
-| **XL** | 200+ | 2000+ | 500m | 1Gi | 1000m | 2Gi |
+| Cluster Size | Nodes | Pods | CPU Request | Memory Request |
+|---|---|---|---|---|
+| **Small** | 1-10 | < 100 | 200m | 256Mi |
+| **Medium** | 10-50 | 100-500 | 200m | 512Mi |
+| **Large** | 50-200 | 500-2000 | 200m | 2Gi |
+| **XL** | 200+ | 2000+ | 200m | 4Gi |
 
-> **Why it matters:** Each collection cycle, zxporter queries nodemon for every node, iterates every pod, and builds snapshots. With 2000 pods, a single cycle processes 2000+ container metrics. Undersized zxporter will be slow (data arrives late) or OOM-killed.
+Do not set a memory limit: a limit below the peak gets zxporter OOM-killed, and the only OOM kills seen in production were on clusters that set one. For 300+ nodes raise the request further, or let zxporter size itself from the node count with `--set clusterSizer.enabled=true`.
 
-> **Nodemon is fine** — it only collects metrics from its own node, so resource usage is constant regardless of cluster size. The defaults (100m CPU, 128Mi memory) work for all sizes.
+> **Why it matters:** Each collection cycle, zxporter queries nodemon for every node, iterates every pod, and builds snapshots. With 2000 pods, a single cycle processes 2000+ container metrics. An undersized request lets the scheduler pack zxporter onto a node that cannot hold its peak.
+
+> **Nodemon is fine** — it only collects metrics from its own node, so resource usage is constant regardless of cluster size. The defaults (60m CPU, 256Mi memory request, 256Mi memory limit) work for all sizes.
 
 **To patch the resources in the manifest:**
 ```bash
@@ -228,23 +230,21 @@ Use this table to pick the right resources:
 # (grep "resources:" alone matches RBAC rules — isolate the Deployment block first)
 awk '/kind: Deployment/,/^---/' /tmp/new-zxporter.yaml | grep -A4 "resources:"
 
-# For a Medium cluster (10-50 nodes), patch to 200m/256Mi:
+# For a Large cluster (50-200 nodes), patch the memory request to 2Gi:
 # The easiest way is to edit the file directly:
 # vim /tmp/new-zxporter.yaml    (search for "name: manager", then find "resources:" below it)
 # OR use yq:
 # yq eval '(select(.kind == "Deployment") | .spec.template.spec.containers[0].resources.requests.cpu) = "200m"' -i /tmp/new-zxporter.yaml
-# yq eval '(select(.kind == "Deployment") | .spec.template.spec.containers[0].resources.requests.memory) = "256Mi"' -i /tmp/new-zxporter.yaml
+# yq eval '(select(.kind == "Deployment") | .spec.template.spec.containers[0].resources.requests.memory) = "2Gi"' -i /tmp/new-zxporter.yaml
 ```
 
 **For Helm installs** (Step 5a), pass resources directly:
 ```bash
 --set resources.requests.cpu=200m \
---set resources.requests.memory=256Mi \
---set resources.limits.cpu=400m \
---set resources.limits.memory=512Mi
+--set resources.requests.memory=2Gi
 ```
 
-> **If you're unsure,** start with Medium and monitor. You can always adjust later with `kubectl edit deployment devzero-zxporter-controller-manager -n devzero-system` or a Helm upgrade.
+> **If you're unsure,** keep the default (Medium) and monitor. You can always adjust later with `kubectl edit deployment devzero-zxporter-controller-manager -n devzero-system` or a Helm upgrade.
 
 ---
 
@@ -554,7 +554,7 @@ kubectl get secret devzero-zxporter-token -n $NEW_NS -o jsonpath='{.data.CLUSTER
 kubectl apply -f /tmp/new-zxporter.yaml
 ```
 
-> **What is happening:** The manifest creates RBAC, zxporter Deployment (2 replicas), nodemon DaemonSet (1 pod per node), and a Prometheus cleanup Job (harmless). The ConfigMap and Secret we restored in 5a-2 provide the token and config that zxporter reads on startup.
+> **What is happening:** The manifest creates RBAC, zxporter Deployment (1 replica; 2 with `highAvailability.enabled=true`), nodemon DaemonSet (1 pod per node), and a Prometheus cleanup Job (harmless). The ConfigMap and Secret we restored in 5a-2 provide the token and config that zxporter reads on startup.
 
 ---
 

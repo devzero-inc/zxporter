@@ -33,6 +33,11 @@ ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 ARG GIT_TREE_STATE=clean
 
+# FIPS 140-3: GOFIPS140=v1.0.0 links Go's frozen, CMVP-validated crypto
+# module and makes fips140=on the binary's default (the "-fips" image tags);
+# "off" is Go's default build. See docs/self-hosted/supply-chain.md.
+ARG GOFIPS140=off
+ENV GOFIPS140=${GOFIPS140}
 # Build
 # GOARCH comes from TARGETARCH, which BuildKit sets from --platform (or the
 # host's platform when none is given), so the binary always matches the image.
