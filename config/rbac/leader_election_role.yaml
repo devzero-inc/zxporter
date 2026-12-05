@@ -1,4 +1,8 @@
-# permissions to do leader election.
+# zxporter's only write permissions. All of them are namespaced to zxporter's
+# own namespace, and all but two are limited to named objects.
+#
+# Keep in step with the Helm chart's devzero-zxporter-leader-election-role
+# (helm-chart/zxporter/templates/zxporter-rbac.yaml).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -7,45 +11,25 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: leader-election-role
 rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  - deployments
-  - serviceaccounts
-  - services
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-    - "apps"
-  resources:
-    - deployments
-  verbs:
-    - get
-    - list
-    - watch
-    - create
-    - update
-    - patch
-    - delete
+# Leader election (controller-runtime LeaseLock). RBAC cannot limit create to a
+# name, so create is namespace-wide; read and renew are limited to zxporter's
+# own Lease (LeaderElectionID in cmd/main.go).
 - apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
-  - get
-  - list
-  - watch
   - create
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  resourceNames:
+  - 055ced15.devzero.io
+  verbs:
+  - get
   - update
-  - patch
-  - delete
+# Leader-election Events.
 - apiGroups:
   - ""
   resources:
@@ -53,18 +37,28 @@ rules:
   verbs:
   - create
   - patch
+# The cluster token zxporter stores after a PAT exchange or re-registration
+# (USE_SECRET_FOR_TOKEN=true). The installer creates this Secret, so zxporter
+# needs no create: kustomize rewrites "token" to the prefixed Secret name.
 - apiGroups:
-    - rbac.authorization.k8s.io
+  - ""
   resources:
-    - rolebindings
-    - roles
-    - clusterrolebindings
-    - clusterroles
+  - secrets
+  resourceNames:
+  - token
   verbs:
-    - create
-    - delete
-    - get
-    - list
-    - patch
-    - update
-    - watch
+  - get
+  - update
+# ConfigMap token storage (USE_SECRET_FOR_TOKEN=false in the env ConfigMap):
+# zxporter reads and writes the token in its own env ConfigMap. The bundle sets
+# Secret mode, but that is a ConfigMap value a user can flip, so the named
+# ConfigMap stays writable. kustomize rewrites "env-config" to the prefixed name.
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  resourceNames:
+  - env-config
+  verbs:
+  - get
+  - update

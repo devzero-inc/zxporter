@@ -47,7 +47,7 @@ Kubernetes: `>=1.31.0-0`
 | config.collectorMode | string | `"netfilter"` |  |
 | config.containerPort | int | `9101` |  |
 | config.containerRedMetrics | bool | `false` |  |
-| config.dakrUrl | string | `""` |  |
+| config.dakrUrl | string | `""` | Sets DAKR_URL. Set: wins over `global.dakrUrl`. Empty: `global.dakrUrl`, else netmon reads DAKR_URL from mainConfigMapName (zxporter's). |
 | config.exportInterval | string | `"60s"` |  |
 | config.logLevel | string | `"info"` |  |
 | config.mainConfigMapName | string | `"devzero-zxporter-env-config"` |  |

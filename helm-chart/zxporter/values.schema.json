@@ -111,7 +111,8 @@
           ],
           "properties": {
             "enabled": {},
-            "minAvailable": {}
+            "minAvailable": {},
+            "maxUnavailable": {}
           }
         }
       }
