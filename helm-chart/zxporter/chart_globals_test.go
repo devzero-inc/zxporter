@@ -21,20 +21,24 @@ func envConfig(t *testing.T, args ...string) map[string]string {
 	return nil
 }
 
-// The dz-platform umbrella sets the cluster's identity once, under global.*,
-// and it wins over zxporter's own keys (whose dakrUrl defaults to production,
-// so a chart-first rule would ignore the umbrella). A release that sets no
-// global, or an empty one, renders exactly as before.
+// The dz-platform umbrella sets the cluster's identity once, under global.*.
+// A value set on zxporter itself is an explicit choice and wins over it; the
+// global applies only where zxporter's own key is empty, and the built-in
+// production dakr only where both are. So zxporter.dakrUrl must default to
+// empty: a production default there would shadow every umbrella's global.
 func TestGlobalClusterIdentity(t *testing.T) {
+	const own, global = "https://own.example", "https://dakr.example"
 	for _, tc := range []struct {
 		name          string
 		args          []string
 		context, dakr string
 	}{
-		{"chart values without globals", nil, "test-cluster", "https://dakr.devzero.io"},
-		{"globals win", charttest.Set("global.clusterName=umbrella", "global.dakrUrl=https://dakr.example"), "umbrella", "https://dakr.example"},
-		{"empty globals keep the chart values", charttest.Set("global.clusterName=", "global.dakrUrl="), "test-cluster", "https://dakr.devzero.io"},
-		{"global.clusterName stands in for kubeContextName", charttest.Set("zxporter.kubeContextName=", "global.clusterName=umbrella"), "umbrella", "https://dakr.devzero.io"},
+		{"neither: built-in dakr", nil, "test-cluster", "https://dakr.devzero.io"},
+		{"global only: global", charttest.Set("zxporter.kubeContextName=", "global.clusterName=umbrella", "global.dakrUrl="+global), "umbrella", global},
+		{"component only: component", charttest.Set("zxporter.dakrUrl="+own), "test-cluster", own},
+		{"both: component", charttest.Set("global.clusterName=umbrella", "zxporter.dakrUrl="+own, "global.dakrUrl="+global), "test-cluster", own},
+		{"empty globals: chart values", charttest.Set("global.clusterName=", "global.dakrUrl="), "test-cluster", "https://dakr.devzero.io"},
+		{"empty component: global", charttest.Set("zxporter.dakrUrl=", "global.dakrUrl="+global), "test-cluster", global},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := envConfig(t, tc.args...)

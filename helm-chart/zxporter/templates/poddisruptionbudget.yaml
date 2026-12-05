@@ -1,4 +1,7 @@
-{{- if and .Values.highAvailability.enabled .Values.highAvailability.podDisruptionBudget.enabled }}
+{{- $ha := .Values.highAvailability }}
+{{- /* podDisruptionBudget may be null on releases that turned high availability off. */}}
+{{- $pdb := $ha.podDisruptionBudget | default dict }}
+{{- if $pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -14,11 +17,31 @@ metadata:
   labels:
     {{- include "zxporter.labels" . | nindent 4 }}
 spec:
-  {{- if .Values.highAvailability.podDisruptionBudget.minAvailable }}
-  minAvailable: {{ .Values.highAvailability.podDisruptionBudget.minAvailable }}
+  {{- if $ha.enabled }}
+  {{- /* Two replicas: keep minAvailable running through a drain. */}}
+  {{- if $pdb.minAvailable }}
+  minAvailable: {{ $pdb.minAvailable }}
   {{- end }}
-  {{- if .Values.highAvailability.podDisruptionBudget.maxUnavailable }}
-  maxUnavailable: {{ .Values.highAvailability.podDisruptionBudget.maxUnavailable }}
+  {{- if $pdb.maxUnavailable }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
+  {{- /* Clears a maxUnavailable left on the live PDB by the single-replica layout
+         (e.g. applied by dakr's dashboard updater): the API server rejects a
+         PDB that sets both. */}}
+  maxUnavailable: null
+  {{- end }}
+  {{- else }}
+  {{- /* One replica: minAvailable 1 would block every node drain, so allow the
+         eviction. Matches config/manager/poddisruptionbudget.yaml. An explicit
+         maxUnavailable, 0 included, is kept: `default` would turn 0 into 1. */}}
+  {{- if and (hasKey $pdb "maxUnavailable") (not (kindIs "invalid" $pdb.maxUnavailable)) }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
+  maxUnavailable: 1
+  {{- end }}
+  {{- /* Clears the minAvailable of the two-replica layout on objects Helm's
+         three-way merge does not own (see config/manager/poddisruptionbudget.yaml). */}}
+  minAvailable: null
   {{- end }}
   selector:
     matchLabels:
