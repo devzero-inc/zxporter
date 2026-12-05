@@ -33,6 +33,11 @@ ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 ARG GIT_TREE_STATE=clean
 
+# FIPS 140-3: GOFIPS140=v1.0.0 links Go's frozen, CMVP-validated crypto
+# module and makes fips140=on the binary's default (the "-fips" image tags);
+# "off" is Go's default build. See docs/self-hosted/supply-chain.md.
+ARG GOFIPS140=off
+ENV GOFIPS140=${GOFIPS140}
 # Build
 # GOARCH comes from TARGETARCH, which BuildKit sets from --platform (or the
 # host's platform when none is given), so the binary always matches the image.
@@ -51,19 +56,17 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg,sharing=shared \
     -X github.com/devzero-inc/zxporter/internal/version.buildDate=${BUILD_DATE}" \
     -o manager cmd/main.go
 
-# Use distroless as minimal base image to package the manager binary
-# Refer to https://github.com/GoogleContainerTools/distroless for more details
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS production
-RUN apk add --no-cache bash kubectl
-
-FROM production
+# Runtime (KUB-151 S10): distroless static (Debian 13), nonroot uid/gid 65532.
+# It ships CA certificates, tzdata and /etc/passwd, which is all the manager
+# reads from its root filesystem. The manager execs nothing, so the image has
+# no shell, kubectl or package manager, and a customer's scanner finds no OS
+# package without a fix.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=builder /workspace/manager .
 USER 65532:65532
 
-COPY ./entrypoint.sh /entrypoint.sh
-
-ENTRYPOINT ["/entrypoint.sh", "/manager"]
+ENTRYPOINT ["/manager"]
 
 # OCI metadata last: per-release values must not invalidate the layers above.
 ARG VERSION=v0.0.1

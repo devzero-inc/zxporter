@@ -96,6 +96,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- with include "devzero-common.customCA.env" . }}{{ . | nindent 12 }}{{- end }}
           {{- if .Values.zxporter.useSecretForToken }}
           {{- $existingName := dig "existingSecret" "name" "" .Values.zxporter }}
           {{- if $existingName }}
@@ -162,11 +163,15 @@ spec:
             - mountPath: /etc/zxporter/config
               name: config-volume
               readOnly: true
+            {{- with include "devzero-common.customCA.volumeMount" . }}{{ . | nindent 12 }}{{- end }}
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: devzero-zxporter-controller-manager
       terminationGracePeriodSeconds: 10
       volumes:
         - configMap:
             name: {{ .Values.zxporter.tokenConfigMapName }}
           name: config-volume
+        {{- with include "devzero-common.customCA.volume" . }}{{ . | nindent 8 }}{{- end }}

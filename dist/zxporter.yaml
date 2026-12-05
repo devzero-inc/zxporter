@@ -42,44 +42,20 @@ metadata:
   namespace: devzero-system
 rules:
 - apiGroups:
-  - ""
-  resources:
-  - configmaps
-  - deployments
-  - serviceaccounts
-  - services
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
-  - get
-  - list
-  - watch
   - create
+- apiGroups:
+  - coordination.k8s.io
+  resourceNames:
+  - 055ced15.devzero.io
+  resources:
+  - leases
+  verbs:
+  - get
   - update
-  - patch
-  - delete
 - apiGroups:
   - ""
   resources:
@@ -88,20 +64,23 @@ rules:
   - create
   - patch
 - apiGroups:
-  - rbac.authorization.k8s.io
+  - ""
+  resourceNames:
+  - devzero-zxporter-token
   resources:
-  - rolebindings
-  - roles
-  - clusterrolebindings
-  - clusterroles
+  - secrets
   verbs:
-  - create
-  - delete
   - get
-  - list
-  - patch
   - update
-  - watch
+- apiGroups:
+  - ""
+  resourceNames:
+  - devzero-zxporter-env-config
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -174,12 +153,15 @@ metadata:
 rules:
 - apiGroups:
   - ""
+  resourceNames:
+  - cluster-autoscaler-status
+  - default-mig-parted-config
+  - kubeadm-config
   resources:
   - configmaps
   verbs:
   - get
   - list
-  - update
   - watch
 - apiGroups:
   - ""
@@ -194,47 +176,18 @@ rules:
   - pods
   - replicationcontrollers
   - resourcequotas
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - nodes/metrics
-  - nodes/proxy
-  - nodes/status
-  - pods/status
-  verbs:
-  - get
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-- apiGroups:
-  - ""
-  resourceNames:
-  - devzero-zxporter-token
-  resources:
-  - secrets
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
   - serviceaccounts
   - services
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes/proxy
+  verbs:
+  - get
 - apiGroups:
   - apiextensions.k8s.io
   resources:
@@ -244,36 +197,15 @@ rules:
   - list
   - watch
 - apiGroups:
-  - apiregistration.k8s.io
-  resources:
-  - apiservices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - apps
   resources:
   - daemonsets
+  - deployments
   - replicasets
   - statefulsets
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - argoproj.io
@@ -338,6 +270,7 @@ rules:
 - apiGroups:
   - dakr.devzero.io
   resources:
+  - workloadoptimizationpolicies
   - workloadrecommendations
   - workloadrules
   verbs:
@@ -357,27 +290,9 @@ rules:
   resources:
   - collectionpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - devzero.karpenter.sh
   resources:
@@ -566,16 +481,6 @@ rules:
   - clusterrolebindings
   - clusterroles
   - rolebindings
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
   - roles
   verbs:
   - get
@@ -873,7 +778,7 @@ metadata:
   name: devzero-zxporter-controller-manager
   namespace: devzero-system
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       control-plane: controller-manager
@@ -930,7 +835,7 @@ spec:
         resources:
           requests:
             cpu: 200m
-            memory: 2Gi
+            memory: 512Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -943,6 +848,8 @@ spec:
       priorityClassName: devzero-zxporter-devzero-zxporter-critical
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: devzero-zxporter-controller-manager
       terminationGracePeriodSeconds: 10
       volumes:
@@ -956,7 +863,8 @@ metadata:
   name: devzero-zxporter-devzero-zxporter-pdb
   namespace: devzero-system
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
+  minAvailable: null
   selector:
     matchLabels:
       control-plane: controller-manager
