@@ -230,21 +230,9 @@ func NewDakrClient(dakrBaseURL string, clusterToken string, logger logr.Logger) 
 
 	clientHeadersInterceptor := newClientHeadersInterceptor(clientHeaders)
 
-	// Create custom HTTP client with improved timeout and connection pool settings
 	httpClient := &http.Client{
-		Timeout: 120 * time.Second,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 20,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
-			DisableKeepAlives:   false,
-			DisableCompression:  false,
-		},
+		Timeout:   120 * time.Second,
+		Transport: newDakrTransport(),
 	}
 
 	// Common options for all clients
@@ -290,6 +278,34 @@ func NewDakrClient(dakrBaseURL string, clusterToken string, logger logr.Logger) 
 		clientHeaders:        clientHeaders,
 		operatorHealthClient: operatorHealthClient,
 		k8sClient:            k8sClient,
+	}
+}
+
+// newDakrTransport returns the transport every dakr client shares.
+//
+// It negotiates HTTP/2 over TLS through ALPN and falls back to HTTP/1.1 when
+// the server does not offer h2. Setting DialContext makes net/http stop
+// attempting HTTP/2 on its own, so without ForceAttemptHTTP2 this client spoke
+// only HTTP/1.1: an AWS ALB whose target group uses the HTTP2 or gRPC protocol
+// version answers every such request with HTTP 464, and zxporter crash-looped
+// on its first call (the PAT exchange). An http:// URL still uses HTTP/1.1.
+//
+// Proxy is not set, as before: zxporter has never honoured HTTPS_PROXY for
+// dakr, and turning it on here would change where an existing install sends
+// its traffic.
+func newDakrTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DisableKeepAlives:   false,
+		DisableCompression:  false,
 	}
 }
 

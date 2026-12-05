@@ -51,44 +51,20 @@ metadata:
   namespace: devzero-system
 rules:
 - apiGroups:
-  - ""
-  resources:
-  - configmaps
-  - deployments
-  - serviceaccounts
-  - services
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
-  - get
-  - list
-  - watch
   - create
+- apiGroups:
+  - coordination.k8s.io
+  resourceNames:
+  - 055ced15.devzero.io
+  resources:
+  - leases
+  verbs:
+  - get
   - update
-  - patch
-  - delete
 - apiGroups:
   - ""
   resources:
@@ -97,20 +73,23 @@ rules:
   - create
   - patch
 - apiGroups:
-  - rbac.authorization.k8s.io
+  - ""
+  resourceNames:
+  - devzero-zxporter-token
   resources:
-  - rolebindings
-  - roles
-  - clusterrolebindings
-  - clusterroles
+  - secrets
   verbs:
-  - create
-  - delete
   - get
-  - list
-  - patch
   - update
-  - watch
+- apiGroups:
+  - ""
+  resourceNames:
+  - devzero-zxporter-env-config
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -183,12 +162,15 @@ metadata:
 rules:
 - apiGroups:
   - ""
+  resourceNames:
+  - cluster-autoscaler-status
+  - default-mig-parted-config
+  - kubeadm-config
   resources:
   - configmaps
   verbs:
   - get
   - list
-  - update
   - watch
 - apiGroups:
   - ""
@@ -203,47 +185,18 @@ rules:
   - pods
   - replicationcontrollers
   - resourcequotas
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - nodes/metrics
-  - nodes/proxy
-  - nodes/status
-  - pods/status
-  verbs:
-  - get
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-- apiGroups:
-  - ""
-  resourceNames:
-  - devzero-zxporter-token
-  resources:
-  - secrets
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
   - serviceaccounts
   - services
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes/proxy
+  verbs:
+  - get
 - apiGroups:
   - apiextensions.k8s.io
   resources:
@@ -253,36 +206,15 @@ rules:
   - list
   - watch
 - apiGroups:
-  - apiregistration.k8s.io
-  resources:
-  - apiservices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - apps
   resources:
   - daemonsets
+  - deployments
   - replicasets
   - statefulsets
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - argoproj.io
@@ -347,6 +279,7 @@ rules:
 - apiGroups:
   - dakr.devzero.io
   resources:
+  - workloadoptimizationpolicies
   - workloadrecommendations
   - workloadrules
   verbs:
@@ -366,27 +299,9 @@ rules:
   resources:
   - collectionpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - devzero.io
-  resources:
-  - collectionpolicies/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - devzero.karpenter.sh
   resources:
@@ -575,16 +490,6 @@ rules:
   - clusterrolebindings
   - clusterroles
   - rolebindings
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
   - roles
   verbs:
   - get
@@ -882,7 +787,7 @@ metadata:
   name: devzero-zxporter-controller-manager
   namespace: devzero-system
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       control-plane: controller-manager
@@ -939,7 +844,7 @@ spec:
         resources:
           requests:
             cpu: 200m
-            memory: 2Gi
+            memory: 512Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -952,6 +857,8 @@ spec:
       priorityClassName: devzero-zxporter-devzero-zxporter-critical
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: devzero-zxporter-controller-manager
       terminationGracePeriodSeconds: 10
       volumes:
@@ -965,7 +872,8 @@ metadata:
   name: devzero-zxporter-devzero-zxporter-pdb
   namespace: devzero-system
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
+  minAvailable: null
   selector:
     matchLabels:
       control-plane: controller-manager
@@ -977,10 +885,10 @@ metadata:
   name: zxporter-nodemon
   namespace: devzero-system
   labels:
-    helm.sh/chart: zxporter-nodemon-0.1.29
+    helm.sh/chart: zxporter-nodemon-0.3.3
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.1.29"
+    app.kubernetes.io/version: "0.3.3"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1067,10 +975,10 @@ kind: ClusterRole
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.1.29
+    helm.sh/chart: zxporter-nodemon-0.3.3
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.1.29"
+    app.kubernetes.io/version: "0.3.3"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1120,10 +1028,10 @@ kind: ClusterRoleBinding
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.1.29
+    helm.sh/chart: zxporter-nodemon-0.3.3
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.1.29"
+    app.kubernetes.io/version: "0.3.3"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1145,16 +1053,11 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.1.29
+    helm.sh/chart: zxporter-nodemon-0.3.3
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.1.29"
+    app.kubernetes.io/version: "0.3.3"
     app.kubernetes.io/managed-by: Helm
-  annotations:
-    ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
-    ignore-check.kube-linter.io/run-as-non-root: "This daemon set needs to run DCGM Exporter as root to access the GPU metrics."
-    ignore-check.kube-linter.io/privilege-escalation-container: "This daemon set needs escalate privileges for DCGM Exporter."
-    ignore-check.kube-linter.io/no-read-only-root-fs: "This daemon set needs to run DCGM Exporter with read-only root filesystem."
 spec:
   selector:
     matchLabels:
@@ -1169,6 +1072,150 @@ spec:
       priorityClassName: devzero-zxporter-devzero-zxporter-critical
       hostPID: true
       serviceAccountName: zxporter-nodemon
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values:
+                - "true"
+              - key: feature.node.kubernetes.io/pci-10de.present
+                operator: NotIn
+                values:
+                - "true"
+              - key: k8s.amazonaws.com/accelerator
+                operator: DoesNotExist
+              - key: karpenter.k8s.aws/instance-gpu-manufacturer
+                operator: NotIn
+                values:
+                - nvidia
+              - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+              - key: kubernetes.azure.com/accelerator
+                operator: DoesNotExist
+      tolerations:
+        - effect: NoExecute
+          operator: Exists
+        - effect: NoSchedule
+          operator: Exists
+        - effect: PreferNoSchedule
+          operator: Exists
+      containers:
+        - name: zxporter-nodemon
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            capabilities:
+              add:
+                - SYS_PTRACE
+            # Bottlerocket (SELinux enforcing) gives each container a unique MCS
+            # category pair, which denies reading other containers' files via
+            # /proc/<pid>/root (JVM hsperfdata, runtime binaries). Granting the
+            # full category range keeps the container_t type; it is a no-op where
+            # SELinux is not enforcing.
+            seLinuxOptions:
+              level: "s0:c0.c1023"
+          image: "ttl.sh/zxporter-nodemon:latest"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 6061
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          envFrom:
+            - configMapRef:
+                name: zxporter-nodemon-zxporter-nodemon
+          env:
+            - name: "NODE_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: "POD_NAMESPACE"
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Cap GOMAXPROCS: nodemon has no CPU limit, so on high-core GPU nodes
+            # the Go runtime would otherwise size P's/GC workers to the full node
+            # core count, inflating baseline memory. nodemon's work is light.
+            - name: "GOMAXPROCS"
+              value: "2"
+            - name: "RUNTIME_METRICS_ENABLED"
+              value: "true"
+            - name: "CGROUP_METRICS_ENABLED"
+              value: "true"
+            - name: "DCGM_HOST"
+              value: "localhost"
+          volumeMounts:
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+              readOnly: true
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 60m
+              memory: 256Mi
+---
+# Source: zxporter-nodemon/templates/daemonset.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: zxporter-nodemon-gpu
+  namespace: devzero-system
+  labels:
+    app.kubernetes.io/part-of: dz-platform
+    devzero.io/component: zxporter-nodemon
+    helm.sh/chart: zxporter-nodemon-0.3.3
+    app.kubernetes.io/name: zxporter-nodemon
+    app.kubernetes.io/instance: zxporter-nodemon-gpu
+    app.kubernetes.io/version: "0.3.3"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
+    ignore-check.kube-linter.io/run-as-non-root: "This daemon set needs to run DCGM Exporter as root to access the GPU metrics."
+    ignore-check.kube-linter.io/privilege-escalation-container: "This daemon set needs escalate privileges for DCGM Exporter."
+    ignore-check.kube-linter.io/no-read-only-root-fs: "This daemon set needs to run DCGM Exporter with read-only root filesystem."
+    devzero.io/gpu-runtime-mode: "auto"
+    devzero.io/gpu-runtime-class: "nvidia"
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zxporter-nodemon
+      app.kubernetes.io/instance: zxporter-nodemon-gpu
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zxporter-nodemon
+        app.kubernetes.io/instance: zxporter-nodemon-gpu
+    spec:
+      priorityClassName: devzero-zxporter-devzero-zxporter-critical
+      hostPID: true
+      runtimeClassName: "nvidia"
+      serviceAccountName: zxporter-nodemon
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       volumes:
         - name: "pod-gpu-resources"
           hostPath:
@@ -1188,7 +1235,7 @@ spec:
             nodeSelectorTerms:
             - matchExpressions:
               - key: nvidia.com/gpu.present
-                operator: NotIn
+                operator: In
                 values:
                 - "true"
       tolerations:
@@ -1333,38 +1380,38 @@ spec:
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: zxporter-nodemon-gpu
+  name: zxporter-nodemon-gpu-default-runtime
   namespace: devzero-system
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.1.29
+    helm.sh/chart: zxporter-nodemon-0.3.3
     app.kubernetes.io/name: zxporter-nodemon
-    app.kubernetes.io/instance: zxporter-nodemon-gpu
-    app.kubernetes.io/version: "0.1.29"
+    app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
+    app.kubernetes.io/version: "0.3.3"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
     ignore-check.kube-linter.io/run-as-non-root: "This daemon set needs to run DCGM Exporter as root to access the GPU metrics."
     ignore-check.kube-linter.io/privilege-escalation-container: "This daemon set needs escalate privileges for DCGM Exporter."
     ignore-check.kube-linter.io/no-read-only-root-fs: "This daemon set needs to run DCGM Exporter with read-only root filesystem."
-    devzero.io/gpu-runtime-mode: "auto"
-    devzero.io/gpu-runtime-class: "nvidia"
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: zxporter-nodemon
-      app.kubernetes.io/instance: zxporter-nodemon-gpu
+      app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
   template:
     metadata:
       labels:
         app.kubernetes.io/name: zxporter-nodemon
-        app.kubernetes.io/instance: zxporter-nodemon-gpu
+        app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
     spec:
       priorityClassName: devzero-zxporter-devzero-zxporter-critical
       hostPID: true
-      runtimeClassName: "nvidia"
       serviceAccountName: zxporter-nodemon
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       volumes:
         - name: "pod-gpu-resources"
           hostPath:
@@ -1383,8 +1430,42 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
             - matchExpressions:
-              - key: nvidia.com/gpu.present
+              - key: feature.node.kubernetes.io/pci-10de.present
                 operator: In
+                values:
+                - "true"
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values:
+                - "true"
+            - matchExpressions:
+              - key: k8s.amazonaws.com/accelerator
+                operator: Exists
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values:
+                - "true"
+            - matchExpressions:
+              - key: karpenter.k8s.aws/instance-gpu-manufacturer
+                operator: In
+                values:
+                - nvidia
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values:
+                - "true"
+            - matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: Exists
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values:
+                - "true"
+            - matchExpressions:
+              - key: kubernetes.azure.com/accelerator
+                operator: Exists
+              - key: nvidia.com/gpu.present
+                operator: NotIn
                 values:
                 - "true"
       tolerations:
