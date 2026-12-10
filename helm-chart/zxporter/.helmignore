@@ -11,4 +11,4 @@
 .vscode/
 # Chart tests run with go test; they are not part of the package.
 *_test.go
-README.md.gotmpl
+/README.md.gotmpl

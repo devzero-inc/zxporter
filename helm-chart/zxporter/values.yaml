@@ -29,7 +29,7 @@ podAnnotations: {}
 # The following fields MUST be configured before deployment:
 # 1. zxporter.clusterToken OR zxporter.patToken (at least one required)
 # 2. zxporter.kubeContextName - unique identifier for your cluster (or
-#    global.clusterName, which takes precedence when set)
+#    global.clusterName, which applies while kubeContextName is empty)
 # 3. global.k8sProvider - one of: aws, gcp, azure, oci, other
 #
 # For production deployments, we recommend using patToken for automatic token exchange.
@@ -38,14 +38,17 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.1.29"
+  tag: "v0.3.4"
 # -- Pull secrets for the controller pod, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
 # ZXPorter configuration
 zxporter:
-  # global.dakrUrl, when set (the dz-platform umbrella sets it), takes precedence.
-  dakrUrl: "https://dakr.devzero.io"
+  # -- dakr endpoint zxporter reports to. Set: wins over `global.dakrUrl`.
+  # Empty: `global.dakrUrl`, else DevZero's hosted dakr. Leave it empty in
+  # values files so the global (the dz-platform umbrella sets it) applies.
+  # @default -- `""` (renders `https://dakr.devzero.io` when `global.dakrUrl` is empty too)
+  dakrUrl: ""
   targetNamespaces: ""
   # Cluster token for authentication with the DevZero platform
   # Required: Either clusterToken or patToken must be provided
@@ -64,8 +67,8 @@ zxporter:
   #   - AKS: "my-aks-cluster"
   #   - OCI: "ocid1.cluster.oc1.iad.aaaaaaaa..."
   #   - Other: "production-cluster" or "staging-cluster"
-  # global.clusterName, when set (the dz-platform umbrella sets it), takes
-  # precedence and satisfies this requirement.
+  # Set, it wins over global.clusterName; empty, global.clusterName (the
+  # dz-platform umbrella sets it) applies and satisfies this requirement.
   kubeContextName: ""
   # Existing DevZero cluster ID to attach this install to. Leave empty: a
   # re-install finds its cluster by the kube-system namespace UID. Set it only to
@@ -151,11 +154,18 @@ zxporter:
   tokenSecretName: "devzero-zxporter-token"
   # ConfigMap: Contains configuration and tokens when useSecretForToken=false
   tokenConfigMapName: "devzero-zxporter-env-config"
-# ZXPorter controller resources
+# ZXPorter controller resources.
+# The memory request is sized from production data (leader peak memory across
+# 133 clusters, 2026-12): p50 277Mi, p75 661Mi, p90 1.4Gi, p95 1.8Gi, p99 5.5Gi.
+# Usage scales with node count: median ~240Mi up to 10 nodes, ~1.4Gi at 50-100
+# nodes, ~5.6Gi past 100. 512Mi covers most clusters; raise it for large ones,
+# or enable clusterSizer below to size it from the node count automatically.
+# There is deliberately no memory limit: the only OOM kills seen in production
+# were on clusters that set one.
 resources:
   requests:
     cpu: 200m
-    memory: 2Gi
+    memory: 512Mi
   limits: {}
 # Size the controller's own resources from the cluster's node and core count.
 # When enabled, the controller patches its own Deployment: it scales up as
@@ -199,9 +209,17 @@ affinity: {}
 #
 # The nodemon DaemonSets are unaffected: they already run on every node.
 topologySpreadConstraints: []
-# High Availability Configuration
+# High availability. Off by default: one replica holds the leader lease and
+# does all the work; a second replica only stands by (idling at ~13Mi) while
+# reserving the full resource request. Enable it to fail over without waiting
+# for a reschedule.
+#
+# The PodDisruptionBudget is rendered either way so node drains are never
+# blocked: with high availability off it allows the single replica to be
+# evicted (maxUnavailable: 1, overridable with podDisruptionBudget.maxUnavailable);
+# with it on it keeps minAvailable replicas running.
 highAvailability:
-  enabled: true
+  enabled: false
   podDisruptionBudget:
     enabled: true
     minAvailable: 1

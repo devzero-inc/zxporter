@@ -61,8 +61,8 @@ func listRecords(
 				return
 			}
 
-			srcIP := k.DestAddr.IP() // Addresses are swapped due to cilium issue #21346.
-			dstIP := k.SourceAddr.IP()
+			srcIP := k.DestAddr // Addresses are swapped due to cilium issue #21346.
+			dstIP := k.SourceAddr
 			val := v.(*ctmap.CtEntry)
 			// No DstTranslated on this path. A Cilium CT entry's key holds one
 			// tuple and no reference to the backend a service connection was

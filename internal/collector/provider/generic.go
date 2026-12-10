@@ -35,6 +35,11 @@ const (
 
 	// Region labels
 	topologyRegionLabel = "topology.kubernetes.io/region"
+	// virtualKubeletTypeLabel/Value mark a virtual-kubelet node (Liqo, Azure
+	// ACI, Admiralty). It fronts another cluster or a serverless backend, and
+	// Liqo copies the provider cluster's region onto it.
+	virtualKubeletTypeLabel = "type"
+	virtualKubeletTypeValue = "virtual-kubelet"
 )
 
 // GenericProvider implements basic cloud provider, cluster name, cluster version and cluster region detection
@@ -95,12 +100,8 @@ func (p *GenericProvider) GetClusterMetadata(ctx context.Context) (map[string]in
 			infraProvider = detectedProvider
 		}
 
-		for _, node := range nodes.Items {
-			// Get region from region labels
-			if region, ok := node.Labels[topologyRegionLabel]; ok {
-				infraRegion = region
-				break
-			}
+		if region := regionFromNodes(nodes.Items); region != "" {
+			infraRegion = region
 		}
 	}
 
@@ -140,6 +141,28 @@ func (p *GenericProvider) discoverClusterName(ctx context.Context) (string, erro
 	return "", fmt.Errorf("could not determine cluster name")
 }
 
+// isVirtualKubeletNode reports whether a node is a virtual-kubelet node: no
+// machine of this cluster, so its region and provider ID describe whatever is
+// behind it.
+func isVirtualKubeletNode(node *corev1.Node) bool {
+	return node.Labels[virtualKubeletTypeLabel] == virtualKubeletTypeValue
+}
+
+// regionFromNodes returns the region label of the first node that is a machine
+// of this cluster. A Liqo virtual node carries the peer cluster's region, and
+// whichever node lists first must not price the whole cluster in another one.
+func regionFromNodes(nodes []corev1.Node) string {
+	for i := range nodes {
+		if isVirtualKubeletNode(&nodes[i]) {
+			continue
+		}
+		if region, ok := nodes[i].Labels[topologyRegionLabel]; ok {
+			return region
+		}
+	}
+	return ""
+}
+
 // getProviderFromNodes identifies infrastructure provider from node metadata
 func (p *GenericProvider) getProviderFromNodes(nodes []corev1.Node) string {
 	if len(nodes) == 0 {
@@ -148,6 +171,9 @@ func (p *GenericProvider) getProviderFromNodes(nodes []corev1.Node) string {
 
 	// Check provider IDs for common patterns
 	for _, node := range nodes {
+		if isVirtualKubeletNode(&node) {
+			continue
+		}
 		providerID := node.Spec.ProviderID
 
 		switch {

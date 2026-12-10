@@ -2,6 +2,7 @@
 package collector
 
 import (
+	"crypto/fips140"
 	"fmt"
 	"strings"
 	"time"
@@ -666,7 +667,13 @@ func casBlockUID(kind, name, reason string, streakStart time.Time) string {
 		reason,
 		streakStart.UTC().Format(time.RFC3339Nano),
 	}, "|")
-	return uuid.NewSHA1(casUIDNamespace, []byte(key)).String()
+	// A v5 UUID is SHA-1, which GODEBUG=fips140=only refuses; it is an
+	// identifier here, not a security control, so it runs outside enforcement.
+	var uid string
+	fips140.WithoutEnforcement(func() {
+		uid = uuid.NewSHA1(casUIDNamespace, []byte(key)).String()
+	})
+	return uid
 }
 
 // casBlockEvent renders one observation as the enrichedEvent that goes on the wire.

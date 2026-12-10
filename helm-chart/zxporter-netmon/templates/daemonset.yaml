@@ -71,6 +71,7 @@ spec:
             {{- end }}
             - name: FLUSH_INTERVAL
               value: {{ .Values.config.exportInterval | quote }}
+            {{- with include "devzero-common.customCA.env" . }}{{ . | nindent 12 }}{{- end }}
           args:
             - "-collector-mode={{ .Values.config.collectorMode }}"
             - "-metrics-bind-address=:{{ .Values.config.containerPort }}"
@@ -97,6 +98,7 @@ spec:
             - name: zxporter-config
               mountPath: /etc/zxporter
               readOnly: true
+            {{- with include "devzero-common.customCA.volumeMount" . }}{{ . | nindent 12 }}{{- end }}
             {{- if eq .Values.config.collectorMode "cilium" }}
             - name: bpf-maps
               mountPath: /sys/fs/bpf
@@ -107,6 +109,7 @@ spec:
           configMap:
             name: {{ .Values.config.mainConfigMapName }}
             optional: true
+        {{- with include "devzero-common.customCA.volume" . }}{{ . | nindent 8 }}{{- end }}
         {{- if eq .Values.config.collectorMode "cilium" }}
         - name: bpf-maps
           hostPath:
@@ -117,10 +120,38 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
+      {{- /* EKS Fargate runs one pod per micro-VM and rejects DaemonSet and
+             hostNetwork pods: without this term the DaemonSet targets each
+             Fargate "node" and recreates a pod there that never schedules.
+             Virtual-kubelet nodes (Liqo, Azure ACI, Admiralty; all label
+             themselves type=virtual-kubelet) are the same case: they front
+             another cluster or a serverless backend, so there is no host
+             network to watch, and the pod would never start there.
+             ANDed into every user term too, so a custom affinity cannot drop it. */}}
+      {{- $excludedNodes := list
+            (dict "key" "eks.amazonaws.com/compute-type" "operator" "NotIn" "values" (list "fargate"))
+            (dict "key" "type" "operator" "NotIn" "values" (list "virtual-kubelet")) }}
+      {{- $affinity := deepCopy (.Values.affinity | default dict) }}
+      {{- $nodeAffinity := deepCopy (get $affinity "nodeAffinity" | default dict) }}
+      {{- $required := deepCopy (get $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" | default dict) }}
+      {{- $terms := list }}
+      {{- range $userTerm := (get $required "nodeSelectorTerms" | default list) }}
+      {{-   $term := deepCopy ($userTerm | default dict) }}
+      {{- /* An empty term matches no node; adding the expression would turn
+               it into one that matches every non-excluded node. Keep it. */}}
+      {{-   if or (get $term "matchExpressions") (get $term "matchFields") }}
+      {{-     $_ := set $term "matchExpressions" (concat (get $term "matchExpressions" | default list) $excludedNodes) }}
+      {{-   end }}
+      {{-   $terms = append $terms $term }}
       {{- end }}
+      {{- if not $terms }}
+      {{-   $terms = list (dict "matchExpressions" $excludedNodes) }}
+      {{- end }}
+      {{- $_ := set $required "nodeSelectorTerms" $terms }}
+      {{- $_ := set $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required }}
+      {{- $_ := set $affinity "nodeAffinity" $nodeAffinity }}
+      affinity:
+        {{- toYaml $affinity | nindent 8 }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
