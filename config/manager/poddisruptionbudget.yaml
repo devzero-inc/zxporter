@@ -4,7 +4,14 @@ metadata:
   name: devzero-zxporter-pdb
   namespace: system
 spec:
-  minAvailable: 1
+  # One replica by default: allow its eviction so node drains are not blocked.
+  # Keep in step with helm-chart/zxporter/templates/poddisruptionbudget.yaml.
+  maxUnavailable: 1
+  # Explicit null so a client-side re-apply of dist/installer_updater*.yaml
+  # (dakr's dashboard updater) removes the old minAvailable even from a PDB
+  # that has no last-applied-configuration annotation (e.g. created by Helm);
+  # the API server rejects a PDB that sets both.
+  minAvailable: null
   selector:
     matchLabels:
       control-plane: controller-manager

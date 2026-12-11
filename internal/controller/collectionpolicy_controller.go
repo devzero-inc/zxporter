@@ -208,51 +208,41 @@ func (c PolicyConfig) String() string {
 }
 
 // ========================================
-// COLLECTION POLICY CRD MANAGEMENT
+// RBAC — LEAST PRIVILEGE
 // ========================================
-// +kubebuilder:rbac:groups=devzero.io,resources=collectionpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=devzero.io,resources=collectionpolicies/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devzero.io,resources=collectionpolicies/finalizers,verbs=update
+// These markers generate config/rbac/role.yaml (the kustomize/dist ClusterRole).
+// The Helm chart's ClusterRole (helm-chart/zxporter/templates/zxporter-rbac.yaml)
+// must grant the same rules; keep the two in step.
+//
+// The ClusterRole is read-only. zxporter's only writes are namespaced and named:
+// its own token Secret (or ConfigMap), its leader-election Lease and Events
+// (config/rbac/leader_election_role.yaml), and, when enabled, its own nodemon-gpu
+// DaemonSet and its own Deployment (gpu_runtime_patcher_role.yaml, the chart's
+// cluster-sizer Role). Do not add a cluster-scoped write here.
+//
+// Not granted, on purpose:
+//   - Secrets at cluster scope: a list verb cannot be narrowed to metadata, so
+//     listing Secret metadata would expose every Secret value.
+//   - Any write on Deployments, Services, ServiceAccounts, RBAC objects or
+//     APIServices. Those grants served a metrics-server bootstrap that no longer
+//     exists, and were removed.
+//   - nodes/metrics, nodes/status, pods/status: no code reads these subresources.
 
-// ========================================
-// BOOTSTRAP PERMISSIONS (currently UNUSED)
-// ========================================
-// NOTE: These write permissions were originally added for an "automatic metrics-server
-// installation via kubectl apply in entrypoint.sh" path that DOES NOT EXIST — entrypoint.sh
-// only execs the app, and metrics-server is no longer used (node/container metrics come from the
-// nodemon DaemonSet, with a kubelet /stats/summary fallback). No controller code creates
-// serviceaccounts/clusterroles/clusterrolebindings/rolebindings/apiservices, and deployments/
-// services/serviceaccounts are only ever read by collectors. These create/update/patch grants are
-// dead and are candidates for least-privilege removal (tracked as a follow-up; left intact here to
-// keep this change focused and avoid an unreviewed RBAC reduction).
+// CollectionPolicy CRD: read only. Nothing in zxporter writes a CollectionPolicy
+// or its status, and it sets no finalizers.
+// +kubebuilder:rbac:groups=devzero.io,resources=collectionpolicies,verbs=get;list;watch
 
-// ServiceAccount creation (unused)
-// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// ConfigMaps: only the three ConfigMaps collectors read, by name, never a
+// cluster-wide read. kubeadm-config (kube-system, API endpoint),
+// cluster-autoscaler-status (kube-system, ClusterAutoscalerStatusCollector) and
+// NVIDIA mig-parted's default-mig-parted-config (MigPartedConfigCollector). The
+// list/watch requests carry a metadata.name field selector, which is what lets
+// RBAC authorize them against resourceNames. A ClusterRole's resourceNames match
+// the name in every namespace.
+// liqo-clusterid-configmap is Liqo's own cluster ID (ClusterCollector), read
+// with a plain get, so a peered cluster can be linked to its peer.
+// +kubebuilder:rbac:groups="",resources=configmaps,resourceNames=kubeadm-config;cluster-autoscaler-status;default-mig-parted-config;liqo-clusterid-configmap,verbs=get;list;watch
 
-// RBAC setup for metrics-server (ClusterRoles, ClusterRoleBindings, RoleBindings)
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch
-
-// Service and Deployment creation for metrics-server
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
-
-// APIService registration for metrics-server API
-// +kubebuilder:rbac:groups=apiregistration.k8s.io,resources=apiservices,verbs=get;list;watch;create;update;patch
-
-// ========================================
-// RUNTIME PERMISSIONS
-// ========================================
-// ConfigMap access for cluster token persistence (ONLY write permission in runtime)
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;update
-
-// Secret access for cluster token persistence when useSecretForToken is enabled
-// +kubebuilder:rbac:groups="",resources=secrets,resourceNames=token,verbs=get;update;patch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
-
-// Metrics access
-// +kubebuilder:rbac:groups="",resources=nodes/metrics,verbs=get
 // nodes/proxy: kubelet Summary API fallback (/stats/summary) for nodes without a nodemon pod
 // +kubebuilder:rbac:groups="",resources=nodes/proxy,verbs=get
 
@@ -266,11 +256,14 @@ func (c PolicyConfig) String() string {
 // docs/prometheus-migration-guide.md's devzero-zxporter examples.
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,resourceNames=dz-scheduler,verbs=get
 
+// Inventory reads of objects that used to carry bootstrap writes (now removed).
+// +kubebuilder:rbac:groups="",resources=serviceaccounts;services,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;rolebindings,verbs=get;list;watch
+
 // Core Kubernetes resources (READ-ONLY monitoring and collection)
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods/status,verbs=get
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=nodes/status,verbs=get
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch
@@ -280,7 +273,7 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch
 
-// Apps API Group resources (READ-ONLY monitoring; deployments write lives in the unused bootstrap block above)
+// Apps API Group resources (READ-ONLY monitoring)
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
@@ -351,6 +344,8 @@ func (c PolicyConfig) String() string {
 
 // WorkloadRule CRD for syncing OOM events back to control plane
 // +kubebuilder:rbac:groups=dakr.devzero.io,resources=workloadrules,verbs=get;list;watch
+// WorkloadOptimizationPolicy CRs (cluster-scoped) reflected into the control plane
+// +kubebuilder:rbac:groups=dakr.devzero.io,resources=workloadoptimizationpolicies,verbs=get;list;watch
 
 // Kyverno admission policies and policy reports (optional - only if Kyverno installed)
 // +kubebuilder:rbac:groups=kyverno.io,resources=policies;clusterpolicies,verbs=get;list;watch
@@ -2169,6 +2164,14 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				logger,
 				r.TelemetryLogger,
 			)
+		case "workload_optimization_policy":
+			replacedCollector = collector.NewWorkloadOptimizationPolicyCollector(
+				r.DynamicClient,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
 		case "cnpg_cluster":
 			replacedCollector = collector.NewCNPGCollector(
 				r.DynamicClient,
@@ -3841,6 +3844,26 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 				return collector.NewWorkloadRuleCollector(
 					r.DynamicClient,
 					config.TargetNamespaces,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		// WorkloadOptimizationPolicy CRs (cluster-scoped, so no namespace filter)
+		{
+			collector: collector.NewWorkloadOptimizationPolicyCollector(
+				r.DynamicClient,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.WorkloadOptimizationPolicy,
+			factory: func() collector.ResourceCollector {
+				return collector.NewWorkloadOptimizationPolicyCollector(
+					r.DynamicClient,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,
 					logger,

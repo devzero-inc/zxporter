@@ -20,7 +20,9 @@ spec:
   selector:
     matchLabels:
       control-plane: controller-manager
-  replicas: 2
+  # One replica: the leader does all the work, a standby only reserves its
+  # request. Mirrors the chart's highAvailability.enabled=false default.
+  replicas: 1
   template:
     metadata:
       annotations:
@@ -53,13 +55,11 @@ spec:
       #               - linux
       securityContext:
         runAsNonRoot: true
-        # TODO(user): For common cases that do not require escalating privileges
-        # it is recommended to ensure that all your Pods/Containers are restrictive.
-        # More info: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
-        # Please uncomment the following code if your project does NOT have to work on old Kubernetes
-        # versions < 1.19 or on vendors versions which do NOT support this field by default (i.e. Openshift < 4.11 ).
-        # seccompProfile:
-        #   type: RuntimeDefault
+        # RuntimeDefault matches the Helm chart, so the manifest installer and
+        # the in-app update pass Pod Security "restricted" and Kyverno's
+        # restrict-seccomp-strict policy too.
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - args:
             - --leader-elect
@@ -107,15 +107,13 @@ spec:
               port: 8081
             initialDelaySeconds: 5
             periodSeconds: 10
-          # TODO(user): Configure the resources accordingly based on the project requirements.
-          # More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+          # Same request as the chart's values.yaml default, which documents the
+          # production data behind it. No limit: OOM kills were only ever seen
+          # on clusters that set one.
           resources:
-            #limits:
-            #  cpu: 500m
-            #  memory: 128Mi
             requests:
               cpu: 200m
-              memory: 2Gi
+              memory: 512Mi
           volumeMounts:
             - name: config-volume
               mountPath: /etc/zxporter/config

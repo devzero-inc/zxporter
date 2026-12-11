@@ -40,14 +40,14 @@ Kubernetes: `>=1.31.0-0`
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| affinity | object | `{}` |  |
+| affinity | object | `{}` | Pod affinity. The chart always ANDs `eks.amazonaws.com/compute-type NotIn [fargate]` into every required node selector term, yours included: EKS Fargate cannot run DaemonSet or hostNetwork pods. |
 | commonAnnotations | object | `{}` |  |
 | commonLabels | object | `{}` |  |
 | config.clusterToken | string | `""` |  |
 | config.collectorMode | string | `"netfilter"` |  |
 | config.containerPort | int | `9101` |  |
 | config.containerRedMetrics | bool | `false` |  |
-| config.dakrUrl | string | `""` |  |
+| config.dakrUrl | string | `""` | Sets DAKR_URL. Set: wins over `global.dakrUrl`. Empty: `global.dakrUrl`, else netmon reads DAKR_URL from mainConfigMapName (zxporter's). |
 | config.exportInterval | string | `"60s"` |  |
 | config.logLevel | string | `"info"` |  |
 | config.mainConfigMapName | string | `"devzero-zxporter-env-config"` |  |

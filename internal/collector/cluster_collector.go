@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,11 @@ func (c *ClusterCollector) collectClusterData(ctx context.Context) error {
 		"provider":            providerData["provider"],
 		"region":              providerData["region"],
 	}
+	// Only set when Liqo is installed: dakr links two peered clusters of one
+	// team by these IDs (docs/plans/virtual-kubelet-nodes.md, phase 2).
+	if liqoID := c.getLiqoClusterID(ctx); liqoID != "" {
+		clusterData["liqo_cluster_id"] = liqoID
+	}
 
 	// 11. Send the data through the channel as a slice
 	c.resourceChan <- []CollectedResource{{
@@ -149,6 +155,31 @@ func (c *ClusterCollector) collectClusterData(ctx context.Context) error {
 	}}
 
 	return nil
+}
+
+// Liqo keeps the cluster's own Liqo cluster ID, chosen at install, in this
+// ConfigMap of its install namespace. LIQO_NAMESPACE overrides the namespace
+// for an install outside the default.
+const (
+	liqoClusterIDConfigMap = "liqo-clusterid-configmap"
+	liqoClusterIDKey       = "CLUSTER_ID"
+	liqoDefaultNamespace   = "liqo"
+)
+
+// getLiqoClusterID returns the cluster's own Liqo cluster ID, or "" when Liqo
+// is not installed or the ConfigMap cannot be read. Any failure is expected on
+// a cluster without Liqo and only logged at debug level.
+func (c *ClusterCollector) getLiqoClusterID(ctx context.Context) string {
+	ns := os.Getenv("LIQO_NAMESPACE")
+	if ns == "" {
+		ns = liqoDefaultNamespace
+	}
+	cm, err := c.k8sClient.CoreV1().ConfigMaps(ns).Get(ctx, liqoClusterIDConfigMap, metav1.GetOptions{})
+	if err != nil {
+		c.logger.V(1).Info("No Liqo cluster ID", "namespace", ns, "error", err.Error())
+		return ""
+	}
+	return strings.TrimSpace(cm.Data[liqoClusterIDKey])
 }
 
 // getKubernetesVersion gets the Kubernetes version from the API server

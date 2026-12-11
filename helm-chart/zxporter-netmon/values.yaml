@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.1.29"
+  tag: "v0.3.4"
 # -- Pull secrets for the netmon pods, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -98,6 +98,9 @@ nodeSelector: {}
 tolerations:
   - operator: Exists
     effect: NoSchedule
+# -- Pod affinity. The chart always ANDs `eks.amazonaws.com/compute-type NotIn [fargate]`
+# into every required node selector term, yours included: EKS Fargate cannot run
+# DaemonSet or hostNetwork pods.
 affinity: {}
 hostNetwork: true
 dnsPolicy: ClusterFirstWithHostNet
@@ -116,8 +119,8 @@ config:
   exportInterval: "60s"
   # Collector mode: 'netfilter' or 'ebpf'
   collectorMode: "netfilter"
-  # Sets DAKR_URL; empty reads it from mainConfigMapName. global.dakrUrl, when
-  # set (the dz-platform umbrella sets it), takes precedence.
+  # -- Sets DAKR_URL. Set: wins over `global.dakrUrl`. Empty: `global.dakrUrl`,
+  # else netmon reads DAKR_URL from mainConfigMapName (zxporter's).
   dakrUrl: ""
   clusterToken: ""
   # Name of the Secret containing CLUSTER_TOKEN (created by the zxporter installer).

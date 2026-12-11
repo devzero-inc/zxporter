@@ -74,6 +74,20 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
+      # Same exclusions as the zxporter-netmon chart: EKS Fargate rejects
+      # hostNetwork pods, and virtual-kubelet nodes (Liqo, Azure ACI,
+      # Admiralty) have no host network to watch.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: eks.amazonaws.com/compute-type
+                    operator: NotIn
+                    values: ["fargate"]
+                  - key: type
+                    operator: NotIn
+                    values: ["virtual-kubelet"]
       tolerations:
         - operator: Exists
           effect: NoSchedule
