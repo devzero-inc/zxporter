@@ -83,6 +83,27 @@ runs:
           --set cleanupController.enabled=false \
           --timeout 5m --wait
 
+    - name: Apply Kyverno CEL policy CRDs
+      shell: bash
+      run: |
+        # The kyverno chart above (Kyverno 1.13) predates the
+        # policies.kyverno.io CEL kinds. Apply only their CRDs, pinned to a
+        # release that serves all ten kinds at v1alpha1/v1beta1/v1, so the
+        # collector's discovery and informers run against the real schemas.
+        # No Kyverno controller reconciles them; the spec only needs the API.
+        KYVERNO_CEL_CRDS_REF=v1.20.0
+        base="https://raw.githubusercontent.com/kyverno/kyverno/${KYVERNO_CEL_CRDS_REF}/config/crds/policies.kyverno.io"
+        for kind in validatingpolicies namespacedvalidatingpolicies \
+                    mutatingpolicies namespacedmutatingpolicies \
+                    imagevalidatingpolicies namespacedimagevalidatingpolicies \
+                    generatingpolicies namespacedgeneratingpolicies \
+                    deletingpolicies namespaceddeletingpolicies; do
+          kubectl apply --server-side -f "${base}/policies.kyverno.io_${kind}.yaml"
+        done
+        kubectl wait --for=condition=Established --timeout=60s \
+          crd/validatingpolicies.policies.kyverno.io \
+          crd/namespacedvalidatingpolicies.policies.kyverno.io
+
     - name: Install Gatekeeper
       shell: bash
       run: |

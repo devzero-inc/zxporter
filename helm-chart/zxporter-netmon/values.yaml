@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.4"
+  tag: "v0.3.5"
 # -- Pull secrets for the netmon pods, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -149,3 +149,12 @@ config:
   pprofBindAddress: ""
   pprofMutexFraction: 0
   pprofBlockRate: 0
+global:
+  # global.edgeMachines runs netmon on edge machines: machines in another
+  # cluster, each exposed here as a Liqo virtual node labelled
+  # devzero.io/edge-machine=true (docs/plans/edge-compute.md). Other virtual
+  # nodes stay excluded. apiServer is this cluster's API URL as reachable from
+  # the edge machines; required when enabled. The parent chart supplies it.
+  edgeMachines:
+    enabled: false
+    apiServer: ""

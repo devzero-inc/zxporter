@@ -1,0 +1,22 @@
+# Reach nodemon pods through the API server's pods/proxy subresource when their
+# pod IP is unreachable from zxporter (VPC CNI network policies in strict mode,
+# pod security groups). Read-only: RBAC maps a proxied GET to the get verb, so
+# zxporter can send nothing but GETs. Namespaced to zxporter's own namespace,
+# where nodemon runs (NodemonClient discovers it through POD_NAMESPACE).
+#
+# Keep in step with the Helm chart's devzero-zxporter-nodemon-proxy-role
+# (helm-chart/zxporter/templates/zxporter-rbac.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: devzero-zxporter
+    app.kubernetes.io/managed-by: kustomize
+  name: nodemon-proxy-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods/proxy
+  verbs:
+  - get

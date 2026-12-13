@@ -551,3 +551,84 @@ func TestOOMAdjustedMemoryUsage(t *testing.T) {
 		})
 	}
 }
+
+// TestProcessContainerMetrics_MarksRuntimeCountersMissingByMetricsSource pins the
+// provenance signal dakr uses to tell "no cgroup counters" from "counters are
+// zero". A container read through the kubelet Summary-API fallback has no CFS,
+// PSI or memory.events data, so its snapshot must say so; a nodemon-sourced
+// container keeps its counters and omits the field from the wire, which is how
+// dakr reads every agent that predates it.
+func TestProcessContainerMetrics_MarksRuntimeCountersMissingByMetricsSource(t *testing.T) {
+	summary, err := parseKubeletSummary([]byte(sampleSummaryJSON), "node-a")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name                 string
+		cache                map[string][]UnifiedContainerMetric
+		wantMissing          bool
+		wantThrottledPeriods int64
+		wantFieldOnTheWire   bool
+	}{
+		{
+			name: "nodemon-sourced container keeps its counters",
+			cache: map[string][]UnifiedContainerMetric{
+				"default/web-0": {{
+					Namespace:           "default",
+					Pod:                 "web-0",
+					Container:           "app",
+					CfsPeriods:          1000,
+					CfsThrottledPeriods: 250,
+				}},
+			},
+			wantMissing:          false,
+			wantThrottledPeriods: 250,
+			wantFieldOnTheWire:   false,
+		},
+		{
+			name:                 "kubelet-fallback container is marked missing",
+			cache:                indexContainerMetricsByPod(containerMetricsFromSummary("node-a", summary)),
+			wantMissing:          true,
+			wantThrottledPeriods: 0,
+			wantFieldOnTheWire:   true,
+		},
+		{
+			name:                 "container absent from every source is marked missing",
+			cache:                map[string][]UnifiedContainerMetric{},
+			wantMissing:          true,
+			wantThrottledPeriods: 0,
+			wantFieldOnTheWire:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := testPod("default", "web-0", "node-a", "app")
+			c := &ContainerResourceCollector{
+				batchChan:                    make(chan CollectedResource, 4),
+				logger:                       logr.Discard(),
+				throttle:                     throttleTracker{lastEmitted: make(map[string]time.Time)},
+				nodemonContainerMetricsCache: tt.cache,
+			}
+
+			c.processContainerMetrics(pod, containerMetricsFor("app"), nil, nil, nil, nil, nil, 0)
+
+			var res CollectedResource
+			select {
+			case res = <-c.batchChan:
+			case <-time.After(time.Second):
+				t.Fatal("expected the container metric to be emitted")
+			}
+			snap, ok := res.Object.(*ContainerMetricsSnapshot)
+			require.True(t, ok, "emitted object is %T", res.Object)
+			require.Equal(t, tt.wantMissing, snap.RuntimeCountersMissing)
+			require.Equal(t, tt.wantThrottledPeriods, snap.CfsThrottledPeriods)
+
+			wire, err := json.Marshal(snap)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(wire, &fields))
+			_, onTheWire := fields["runtimeCountersMissing"]
+			require.Equal(t, tt.wantFieldOnTheWire, onTheWire)
+		})
+	}
+}

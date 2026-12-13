@@ -37,7 +37,8 @@ namespaces, events, endpoints, services, service accounts, PVs, PVCs, quotas,
 limit ranges, replication controllers), apps, batch, networking, storage,
 autoscaling, policy, RBAC objects, CRDs, RuntimeClasses, `metrics.k8s.io`,
 `collectionpolicies.devzero.io`, and the optional third-party CRDs (Karpenter,
-KEDA, Argo, Flux, Flagger, Kyverno, Policy Reports, Gatekeeper, Kubeflow,
+KEDA, Argo, Flux, Flagger, Kyverno (`kyverno.io` and the CEL policy kinds in
+`policies.kyverno.io`), Policy Reports, Gatekeeper, Kubeflow,
 Volcano, Spark, CloudNativePG, Datadog, DevZero's `dakr.devzero.io`). A rule for
 a CRD that is not installed matches nothing. Plus these narrower grants:
 

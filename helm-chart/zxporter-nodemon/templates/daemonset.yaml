@@ -5,6 +5,14 @@
 {{- if or (eq $gpuMode "auto") (eq $gpuMode "explicit") -}}
 {{- $gpuRuntime = $gpuClass -}}
 {{- end -}}
+{{- /* global.edgeMachines.enabled lets nodemon run on edge machines: machines
+       in another cluster, each exposed here as a Liqo virtual node labelled
+       devzero.io/edge-machine=true. See docs/plans/edge-compute.md. */}}
+{{- $edge := ((.Values.global | default dict).edgeMachines | default dict).enabled }}
+{{- $edgeAPIServer := ((.Values.global | default dict).edgeMachines | default dict).apiServer }}
+{{- if and $edge (not $edgeAPIServer) }}
+{{- fail "global.edgeMachines.apiServer is required when global.edgeMachines.enabled is true" }}
+{{- end }}
 {{- $provider := required ".Values.global.k8sProvider is required (gcp|aws|azure|oci|other)" .Values.global.k8sProvider }}
 {{- $legacyRuntimeClassName := .Values.dcgmExporter.runtimeClassName | default "" | toString }}
 {{- $gpuKey := .Values.dcgmExporter.gpuNodeSelector.key | default "" | toString }}
@@ -169,7 +177,13 @@ metadata:
 spec:
   {{- with $.Values.updateStrategy }}
   updateStrategy:
+    {{- /* Overrides merge into the RollingUpdate default, so an OnDelete
+           override still carries the default rollingUpdate block; drop it. */}}
+    {{- if eq (toString .type) "OnDelete" }}
+    type: OnDelete
+    {{- else }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -177,9 +191,13 @@ spec:
       app.kubernetes.io/instance: {{ $v.instance }}
   template:
     metadata:
-      {{- with (include "zxporter-nodemon.podExtraAnnotations" $) }}
+      {{- $podAnnotations := include "zxporter-nodemon.podExtraAnnotations" $ }}
+      {{- if or $podAnnotations $edge }}
       annotations:
-        {{- . | nindent 8 }}
+        {{- with $podAnnotations }}{{ . | nindent 8 }}{{- end }}
+        {{- if $edge }}
+        checksum/edge-kubeconfig: {{ include (print $.Template.BasePath "/edge-kubeconfig-configmap.yaml") $ | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- with (include "zxporter-nodemon.podExtraLabels" $) }}
@@ -215,8 +233,13 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
-      {{- if or $v.withDcgm $cgroupMetricsEnabled }}
+      {{- if or $v.withDcgm $cgroupMetricsEnabled $edge }}
       volumes:
+        {{- if $edge }}
+        - name: edge-kubeconfig
+          configMap:
+            name: {{ include "zxporter-nodemon.fullname" $ }}-edge-kubeconfig
+        {{- end }}
         {{- if $v.withDcgm }}
         - name: "pod-gpu-resources"
           hostPath:
@@ -253,11 +276,21 @@ spec:
       {{- $excludedNodes := list
             (dict "key" "eks.amazonaws.com/compute-type" "operator" "NotIn" "values" (list "fargate"))
             (dict "key" "type" "operator" "NotIn" "values" (list "virtual-kubelet")) }}
+      {{- /* An edge machine is a virtual-kubelet node that IS one real
+             machine, so it gets its own pass with the virtual-node exclusion
+             swapped for devzero.io/edge-machine In [true]. */}}
+      {{- $nodeClasses := list $excludedNodes }}
+      {{- if $edge }}
+      {{-   $nodeClasses = append $nodeClasses (list
+              (dict "key" "eks.amazonaws.com/compute-type" "operator" "NotIn" "values" (list "fargate"))
+              (dict "key" "devzero.io/edge-machine" "operator" "In" "values" (list "true"))) }}
+      {{- end }}
       {{- $affinity := deepCopy ($.Values.nodemon.affinity | default dict) }}
       {{- $nodeAffinity := deepCopy (get $affinity "nodeAffinity" | default dict) }}
       {{- $required := deepCopy (get $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" | default dict) }}
       {{- $userTerms := get $required "nodeSelectorTerms" | default list }}
       {{- $combinedTerms := list }}
+      {{- range $c, $nodeClass := $nodeClasses }}
       {{- range $i, $variantTerm := $v.terms }}
       {{-   if gt (len $userTerms) 0 }}
       {{-     range $userTerm := $userTerms }}
@@ -265,24 +298,29 @@ spec:
       {{- /* An empty term matches no node; adding expressions would turn
                    it into one that matches many. Keep it as written, once. */}}
       {{-       if and (empty (get $term "matchExpressions")) (empty (get $term "matchFields")) }}
-      {{-         if eq $i 0 }}
+      {{-         if and (eq $i 0) (eq $c 0) }}
       {{-           $combinedTerms = append $combinedTerms $term }}
       {{-         end }}
       {{-         continue }}
       {{-       end }}
-      {{-       $_ := set $term "matchExpressions" (concat (get $term "matchExpressions" | default list) $variantTerm $excludedNodes) }}
+      {{-       $_ := set $term "matchExpressions" (concat (get $term "matchExpressions" | default list) $variantTerm $nodeClass) }}
       {{-       $combinedTerms = append $combinedTerms $term }}
       {{-     end }}
       {{-   else }}
-      {{-     $combinedTerms = append $combinedTerms (dict "matchExpressions" (concat $variantTerm $excludedNodes)) }}
+      {{-     $combinedTerms = append $combinedTerms (dict "matchExpressions" (concat $variantTerm $nodeClass)) }}
       {{-   end }}
+      {{- end }}
       {{- end }}
       {{- $_ := set $required "nodeSelectorTerms" $combinedTerms }}
       {{- $_ := set $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required }}
       {{- $_ := set $affinity "nodeAffinity" $nodeAffinity }}
       affinity:
         {{- toYaml $affinity | nindent 8 }}
-      {{- with $.Values.nodemon.tolerations }}
+      {{- $tolerations := $.Values.nodemon.tolerations | default list }}
+      {{- if $edge }}
+      {{-   $tolerations = append $tolerations (dict "key" "virtual-node.liqo.io/not-allowed" "operator" "Exists" "effect" "NoExecute") }}
+      {{- end }}
+      {{- with $tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -345,6 +383,12 @@ spec:
               value: {{ $runtimeMetricsEnabled | quote }}
             - name: "CGROUP_METRICS_ENABLED"
               value: {{ $cgroupMetricsEnabled | quote }}
+            {{- if $edge }}
+            # On an edge machine the in-cluster address is the edge cluster's
+            # API; this kubeconfig reaches the main cluster's instead.
+            - name: "KUBE_CONFIG_PATH"
+              value: /etc/zxporter/edge/kubeconfig
+            {{- end }}
             {{- if $scanHandlerTimeoutMs }}
             - name: "SCAN_HANDLER_TIMEOUT_MS"
               value: {{ $scanHandlerTimeoutMs | quote }}
@@ -354,11 +398,18 @@ spec:
             - name: "DCGM_HOST"
               value: "localhost"
           {{- end }}
-          {{- if $cgroupMetricsEnabled }}
+          {{- if or $cgroupMetricsEnabled $edge }}
           volumeMounts:
+            {{- if $cgroupMetricsEnabled }}
             - name: cgroup
               mountPath: /sys/fs/cgroup
               readOnly: true
+            {{- end }}
+            {{- if $edge }}
+            - name: edge-kubeconfig
+              mountPath: /etc/zxporter/edge
+              readOnly: true
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml $.Values.nodemon.resources | nindent 12 }}

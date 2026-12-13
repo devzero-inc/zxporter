@@ -218,7 +218,9 @@ func (c PolicyConfig) String() string {
 // its own token Secret (or ConfigMap), its leader-election Lease and Events
 // (config/rbac/leader_election_role.yaml), and, when enabled, its own nodemon-gpu
 // DaemonSet and its own Deployment (gpu_runtime_patcher_role.yaml, the chart's
-// cluster-sizer Role). Do not add a cluster-scoped write here.
+// cluster-sizer Role). Do not add a cluster-scoped write here. Reaching nodemon
+// through the API-server pod proxy is a namespaced get on pods/proxy
+// (config/rbac/nodemon_proxy_role.yaml), not a ClusterRole rule.
 //
 // Not granted, on purpose:
 //   - Secrets at cluster scope: a list verb cannot be narrowed to metadata, so
@@ -349,6 +351,7 @@ func (c PolicyConfig) String() string {
 
 // Kyverno admission policies and policy reports (optional - only if Kyverno installed)
 // +kubebuilder:rbac:groups=kyverno.io,resources=policies;clusterpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=policies.kyverno.io,resources=validatingpolicies;namespacedvalidatingpolicies;mutatingpolicies;namespacedmutatingpolicies;imagevalidatingpolicies;namespacedimagevalidatingpolicies;generatingpolicies;namespacedgeneratingpolicies;deletingpolicies;namespaceddeletingpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=wgpolicyk8s.io,resources=policyreports;clusterpolicyreports,verbs=get;list;watch
 
 // Gatekeeper constraint templates and dynamic constraint kinds (optional - only if Gatekeeper installed).
@@ -1955,6 +1958,7 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 		case "kyverno_policy":
 			replacedCollector = collector.NewKyvernoPolicyCollector(
 				r.DynamicClient,
+				r.DiscoveryClient,
 				newConfig.TargetNamespaces,
 				collector.DefaultMaxBatchSize,
 				collector.DefaultMaxBatchTime,
@@ -4092,6 +4096,7 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 		{
 			collector: collector.NewKyvernoPolicyCollector(
 				r.DynamicClient,
+				r.DiscoveryClient,
 				config.TargetNamespaces,
 				collector.DefaultMaxBatchSize,
 				collector.DefaultMaxBatchTime,
@@ -4102,6 +4107,7 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 			factory: func() collector.ResourceCollector {
 				return collector.NewKyvernoPolicyCollector(
 					r.DynamicClient,
+					r.DiscoveryClient,
 					config.TargetNamespaces,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,
@@ -4755,6 +4761,7 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 			case "kyverno_policy":
 				replacedCollector = collector.NewKyvernoPolicyCollector(
 					r.DynamicClient,
+					r.DiscoveryClient,
 					newConfig.TargetNamespaces,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,

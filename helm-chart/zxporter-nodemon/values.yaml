@@ -42,7 +42,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.4"
+  tag: "v0.3.5"
 nodemon:
   # nodemon.affinity -- optional pod affinity/anti-affinity. Leave empty so nodemon schedules on
   # EVERY node (it is the sole source of node/container metrics). Only set this if you intentionally
@@ -137,6 +137,14 @@ global:
   # PriorityClass. The parent zxporter chart supplies it (auto-propagated here).
   priorityClass:
     enabled: true
+  # global.edgeMachines runs nodemon on edge machines: machines in another
+  # cluster, each exposed here as a Liqo virtual node labelled
+  # devzero.io/edge-machine=true (docs/plans/edge-compute.md). Other virtual
+  # nodes stay excluded. apiServer is this cluster's API URL as reachable from
+  # the edge machines; required when enabled. The parent chart supplies it.
+  edgeMachines:
+    enabled: false
+    apiServer: ""
 # Assigns the node agent a custom PriorityClass so it can schedule on
 # memory-packed nodes. When installed standalone the subchart creates the
 # PriorityClass itself (create: true). When installed via the parent zxporter
@@ -229,9 +237,21 @@ dcgmExporter:
   extraEnv: []
   #  - name: LD_LIBRARY_PATH
   #    value: /usr/local/nvidia/lib64
-# updateStrategy -- Controls `daemonset.spec.updateStrategy` field.
-# updateStrategy:
-#   type: RollingUpdate
-#   rollingUpdate:
-#     maxUnavailable: 1
-updateStrategy: {}
+# updateStrategy -- `spec.updateStrategy` of every nodemon DaemonSet.
+#
+# A rolling update replaces at most maxUnavailable pods at a time and waits for
+# each new pod to become Ready. The Kubernetes default of 1 lets a single node
+# whose new pod stays Pending (no room left, a cordoned or broken node) stall
+# the rollout for the whole fleet: a 185-node cluster stopped at 155 updated
+# behind two Pending pods. 10% keeps the rollout moving past a few stuck nodes.
+# maxSurge stays 0: nodemon is one pod per node on a fixed port, and a node
+# briefly without nodemon falls back to kubelet metrics.
+#
+# Overrides merge into this map: set rollingUpdate.maxUnavailable to change the
+# pace, or type: OnDelete to update pods only when you delete them (rollingUpdate
+# is then left out).
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 10%
+    maxSurge: 0

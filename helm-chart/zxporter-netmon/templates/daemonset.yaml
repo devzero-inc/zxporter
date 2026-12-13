@@ -1,3 +1,10 @@
+{{- /* global.edgeMachines.enabled lets netmon run on edge machines: machines
+       in another cluster, each exposed here as a Liqo virtual node labelled
+       devzero.io/edge-machine=true. See docs/plans/edge-compute.md. */}}
+{{- $edge := ((.Values.global | default dict).edgeMachines | default dict).enabled }}
+{{- if and $edge (not (((.Values.global | default dict).edgeMachines | default dict).apiServer)) }}
+{{- fail "global.edgeMachines.apiServer is required when global.edgeMachines.enabled is true" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -19,9 +26,13 @@ spec:
              common and global values, so this emits the merged map once. A
              second `toYaml .Values.podAnnotations` here would duplicate every
              key it holds. */}}
-      {{- with (include "zxporter-netmon.podExtraAnnotations" $) }}
+      {{- $podAnnotations := include "zxporter-netmon.podExtraAnnotations" $ }}
+      {{- if or $podAnnotations $edge }}
       annotations:
-        {{- . | nindent 8 }}
+        {{- with $podAnnotations }}{{ . | nindent 8 }}{{- end }}
+        {{- if $edge }}
+        checksum/edge-kubeconfig: {{ include (print $.Template.BasePath "/edge-kubeconfig-configmap.yaml") $ | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- with (include "zxporter-netmon.podExtraLabels" $) }}
@@ -75,6 +86,11 @@ spec:
           args:
             - "-collector-mode={{ .Values.config.collectorMode }}"
             - "-metrics-bind-address=:{{ .Values.config.containerPort }}"
+            {{- if $edge }}
+            # On an edge machine the in-cluster API address is the edge
+            # cluster's; this kubeconfig reaches the main cluster's instead.
+            - "-metrics-kubeconfig=/etc/zxporter-edge/kubeconfig"
+            {{- end }}
             {{- if .Values.config.containerRedMetrics }}
             - "-container-red-metrics"
             {{- end }}
@@ -98,6 +114,11 @@ spec:
             - name: zxporter-config
               mountPath: /etc/zxporter
               readOnly: true
+            {{- if $edge }}
+            - name: edge-kubeconfig
+              mountPath: /etc/zxporter-edge
+              readOnly: true
+            {{- end }}
             {{- with include "devzero-common.customCA.volumeMount" . }}{{ . | nindent 12 }}{{- end }}
             {{- if eq .Values.config.collectorMode "cilium" }}
             - name: bpf-maps
@@ -105,6 +126,11 @@ spec:
               mountPropagation: HostToContainer
             {{- end }}
       volumes:
+        {{- if $edge }}
+        - name: edge-kubeconfig
+          configMap:
+            name: {{ include "zxporter-netmon.fullname" . }}-edge-kubeconfig
+        {{- end }}
         - name: zxporter-config
           configMap:
             name: {{ .Values.config.mainConfigMapName }}
@@ -131,28 +157,46 @@ spec:
       {{- $excludedNodes := list
             (dict "key" "eks.amazonaws.com/compute-type" "operator" "NotIn" "values" (list "fargate"))
             (dict "key" "type" "operator" "NotIn" "values" (list "virtual-kubelet")) }}
+      {{- /* An edge machine is a virtual-kubelet node that IS one real
+             machine, so it gets its own pass with the virtual-node exclusion
+             swapped for devzero.io/edge-machine In [true]. */}}
+      {{- $nodeClasses := list $excludedNodes }}
+      {{- if $edge }}
+      {{-   $nodeClasses = append $nodeClasses (list
+              (dict "key" "eks.amazonaws.com/compute-type" "operator" "NotIn" "values" (list "fargate"))
+              (dict "key" "devzero.io/edge-machine" "operator" "In" "values" (list "true"))) }}
+      {{- end }}
       {{- $affinity := deepCopy (.Values.affinity | default dict) }}
       {{- $nodeAffinity := deepCopy (get $affinity "nodeAffinity" | default dict) }}
       {{- $required := deepCopy (get $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" | default dict) }}
+      {{- $userTerms := get $required "nodeSelectorTerms" | default list }}
       {{- $terms := list }}
-      {{- range $userTerm := (get $required "nodeSelectorTerms" | default list) }}
-      {{-   $term := deepCopy ($userTerm | default dict) }}
+      {{- range $c, $nodeClass := $nodeClasses }}
+      {{-   range $userTerm := $userTerms }}
+      {{-     $term := deepCopy ($userTerm | default dict) }}
       {{- /* An empty term matches no node; adding the expression would turn
-               it into one that matches every non-excluded node. Keep it. */}}
-      {{-   if or (get $term "matchExpressions") (get $term "matchFields") }}
-      {{-     $_ := set $term "matchExpressions" (concat (get $term "matchExpressions" | default list) $excludedNodes) }}
+                 it into one that matches every non-excluded node. Keep it, once. */}}
+      {{-     if or (get $term "matchExpressions") (get $term "matchFields") }}
+      {{-       $_ := set $term "matchExpressions" (concat (get $term "matchExpressions" | default list) $nodeClass) }}
+      {{-     else if gt $c 0 }}
+      {{-       continue }}
+      {{-     end }}
+      {{-     $terms = append $terms $term }}
       {{-   end }}
-      {{-   $terms = append $terms $term }}
-      {{- end }}
-      {{- if not $terms }}
-      {{-   $terms = list (dict "matchExpressions" $excludedNodes) }}
+      {{-   if not $userTerms }}
+      {{-     $terms = append $terms (dict "matchExpressions" $nodeClass) }}
+      {{-   end }}
       {{- end }}
       {{- $_ := set $required "nodeSelectorTerms" $terms }}
       {{- $_ := set $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required }}
       {{- $_ := set $affinity "nodeAffinity" $nodeAffinity }}
       affinity:
         {{- toYaml $affinity | nindent 8 }}
-      {{- with .Values.tolerations }}
+      {{- $tolerations := .Values.tolerations | default list }}
+      {{- if $edge }}
+      {{-   $tolerations = append $tolerations (dict "key" "virtual-node.liqo.io/not-allowed" "operator" "Exists" "effect" "NoExecute") }}
+      {{- end }}
+      {{- with $tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

@@ -20,6 +20,9 @@ func TestCommonMetadataContract(t *testing.T) {
 			"dcgm disabled": {"--set", "dcgmExporter.enabled=false"},
 			// The pre-gpuOnly layout renders a different set of DaemonSets.
 			"dcgm on every node": {"--set", "dcgmExporter.mode=everyNode"},
+			// Edge machines add a kubeconfig ConfigMap and pod annotations.
+			"edge machines": {"--set", "global.edgeMachines.enabled=true",
+				"--set", "global.edgeMachines.apiServer=https://main.example:443"},
 		},
 	})
 }

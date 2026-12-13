@@ -254,6 +254,10 @@ func containerMetricsFromSummary(nodeName string, summary *kubeletSummary) []Uni
 				Namespace: pod.PodRef.Namespace,
 				Pod:       pod.PodRef.Name,
 				Container: ctr.Name,
+				// The Summary API has no cgroup CFS/PSI/memory.events
+				// counters, so dakr must not read their zeros as "never
+				// throttled".
+				RuntimeCountersMissing: true,
 			}
 			if cpu := ctr.CPU; cpu != nil {
 				m.Timestamp = cpu.Time

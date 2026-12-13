@@ -136,6 +136,22 @@
           "properties": {
             "enabled": {}
           }
+        },
+        "edgeMachines": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Run on edge machines (Liqo virtual nodes labelled devzero.io/edge-machine=true).",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "apiServer": {
+              "type": "string",
+              "description": "This cluster's API URL as reachable from edge machines; required when enabled."
+            }
+          }
         }
       },
       "required": [

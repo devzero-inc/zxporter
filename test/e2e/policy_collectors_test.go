@@ -145,7 +145,7 @@ var _ = Describe("Policy collectors (Kyverno, Gatekeeper, mig-parted)", Ordered,
 
 			By("starting the Kyverno policy and policy report collectors")
 			policyCollector = collector.NewKyvernoPolicyCollector(
-				dynamicClient, nil, policyBatchSize, policyBatchTime, logr.Discard(), nil)
+				dynamicClient, discoClient, nil, policyBatchSize, policyBatchTime, logr.Discard(), nil)
 			Expect(policyCollector.IsAvailable(ctx)).To(BeTrue(),
 				"kyverno CRDs must be installed by the CI action before this suite runs")
 			Expect(policyCollector.Start(ctx)).To(Succeed())
