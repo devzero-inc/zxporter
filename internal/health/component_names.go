@@ -15,6 +15,13 @@ const (
 	ComponentClusterSizer        = "cluster_sizer"
 	ComponentMemoryPressure      = "memory_pressure"
 
+	// ComponentNodemonCoverage reports, per container collection cycle, how
+	// many nodes with pods nodemon served versus how many fell back to the
+	// kubelet Summary API (CPU/memory only) or got no metrics at all. It is
+	// registered by the container resource collector and DEGRADED when the
+	// uncovered share exceeds 10% of nodes with pods.
+	ComponentNodemonCoverage = "nodemon_coverage"
+
 	// ComponentContainerRedMetrics covers the socket probe behind container RED
 	// metrics. It is registered only when the feature is switched on, and is
 	// DEREGISTERED rather than reported unhealthy when the kernel cannot support

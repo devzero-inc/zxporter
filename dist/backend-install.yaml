@@ -92,6 +92,22 @@ rules:
       - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-nodemon-proxy-role
+  namespace: {{.zxporter_namespace}}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods/proxy
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
@@ -470,6 +486,23 @@ rules:
       - list
       - watch
   - apiGroups:
+      - policies.kyverno.io
+    resources:
+      - deletingpolicies
+      - generatingpolicies
+      - imagevalidatingpolicies
+      - mutatingpolicies
+      - namespaceddeletingpolicies
+      - namespacedgeneratingpolicies
+      - namespacedimagevalidatingpolicies
+      - namespacedmutatingpolicies
+      - namespacedvalidatingpolicies
+      - validatingpolicies
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - policy
     resources:
       - poddisruptionbudgets
@@ -602,6 +635,23 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: devzero-zxporter-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: devzero-zxporter-controller-manager
+    namespace: {{.zxporter_namespace}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-nodemon-proxy-rolebinding
+  namespace: {{.zxporter_namespace}}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: devzero-zxporter-nodemon-proxy-role
 subjects:
   - kind: ServiceAccount
     name: devzero-zxporter-controller-manager
@@ -886,10 +936,10 @@ metadata:
   name: zxporter-nodemon
   namespace: {{.zxporter_namespace}}
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -976,10 +1026,10 @@ kind: ClusterRole
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1029,10 +1079,10 @@ kind: ClusterRoleBinding
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1054,12 +1104,17 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
 spec:
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 10%
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: zxporter-nodemon
@@ -1195,10 +1250,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
@@ -1208,6 +1263,11 @@ metadata:
     devzero.io/gpu-runtime-mode: "auto"
     devzero.io/gpu-runtime-class: "nvidia"
 spec:
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 10%
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: zxporter-nodemon
@@ -1393,10 +1453,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.4
+    helm.sh/chart: zxporter-nodemon-0.3.5
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
-    app.kubernetes.io/version: "0.3.4"
+    app.kubernetes.io/version: "0.3.5"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
@@ -1404,6 +1464,11 @@ metadata:
     ignore-check.kube-linter.io/privilege-escalation-container: "This daemon set needs escalate privileges for DCGM Exporter."
     ignore-check.kube-linter.io/no-read-only-root-fs: "This daemon set needs to run DCGM Exporter with read-only root filesystem."
 spec:
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 10%
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: zxporter-nodemon

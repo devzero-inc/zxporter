@@ -288,6 +288,23 @@ rules:
   - list
   - watch
 - apiGroups:
+  - policies.kyverno.io
+  resources:
+  - deletingpolicies
+  - generatingpolicies
+  - imagevalidatingpolicies
+  - mutatingpolicies
+  - namespaceddeletingpolicies
+  - namespacedgeneratingpolicies
+  - namespacedimagevalidatingpolicies
+  - namespacedmutatingpolicies
+  - namespacedvalidatingpolicies
+  - validatingpolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - source.toolkit.fluxcd.io
   resources:
   - buckets
@@ -681,6 +698,58 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: devzero-zxporter-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: devzero-zxporter-controller-manager
+    namespace: {{ .Release.Namespace }}
+---
+# Reach nodemon pods through the API server's pods/proxy subresource when their
+# pod IP is unreachable from zxporter (VPC CNI network policies in strict mode,
+# pod security groups). Read-only: RBAC maps a proxied GET to the get verb.
+# Namespaced to the release namespace, where nodemon runs. Keep in step with
+# config/rbac/nodemon_proxy_role.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  {{- with (include "zxporter.commonAnnotations" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    {{- with (include "zxporter.commonLabels" $) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-nodemon-proxy-role
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods/proxy
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  {{- with (include "zxporter.commonAnnotations" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    {{- with (include "zxporter.commonLabels" $) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-nodemon-proxy-rolebinding
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: devzero-zxporter-nodemon-proxy-role
 subjects:
   - kind: ServiceAccount
     name: devzero-zxporter-controller-manager

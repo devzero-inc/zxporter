@@ -17,6 +17,7 @@ func TestComponentNames_AreDistinct(t *testing.T) {
 		ComponentClusterSizer,
 		ComponentMemoryPressure,
 		ComponentContainerRedMetrics,
+		ComponentNodemonCoverage,
 	}
 	seen := make(map[string]bool)
 	for _, name := range names {

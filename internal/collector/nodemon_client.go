@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -57,6 +58,10 @@ type UnifiedContainerMetric struct {
 	CPUPressureSomeUsec    int64 `json:"cpu_pressure_some_usec,omitempty"`
 	MemoryPressureSomeUsec int64 `json:"memory_pressure_some_usec,omitempty"`
 	MemoryPressureFullUsec int64 `json:"memory_pressure_full_usec,omitempty"`
+	// RuntimeCountersMissing marks a metric that never had the cgroup counters
+	// above: the kubelet Summary-API fallback sets it, because the kubelet
+	// reports no CFS, PSI or memory.events data. Never on the nodemon wire.
+	RuntimeCountersMissing bool `json:"-"`
 	// GPU (optional)
 	GPUUtilization   float64 `json:"gpu_utilization,omitempty"`
 	GPUMemoryUsedMiB float64 `json:"gpu_memory_used_mib,omitempty"`
@@ -190,6 +195,22 @@ const (
 	// — a shared knob is a reasonable follow-up once this fix has had time
 	// to prove out in practice.
 	maxConcurrentNodemonFetches = 20
+	// nodemonConnectTimeout bounds only the TCP connect to a nodemon pod,
+	// separately from the whole-request timeout. A pod that cannot be reached
+	// at all (a network policy, a pod security group, or a CNI rule dropping
+	// cross-node pod traffic) never answers the SYN, so without this bound
+	// each attempt waits out the full request timeout. On a 186-node EKS
+	// cluster where only the local node's nodemon was reachable, ~184
+	// unreachable pods x 15s / maxConcurrentNodemonFetches (20) stretched
+	// every collection cycle to ~140s before the kubelet fallback even
+	// started. Inside one cluster a reachable pod connects in milliseconds,
+	// so 2s is generous; slow-but-reachable large nodes are still bounded
+	// by the request timeout, not this.
+	nodemonConnectTimeout = 2 * time.Second
+	// nodemonIdleConnTimeout keeps one cycle's connections open into the
+	// next (collection runs roughly every 60s), so steady-state cycles reuse
+	// them instead of re-dialing every pod.
+	nodemonIdleConnTimeout = 90 * time.Second
 )
 
 // nodemonNodeFetchResult is one node's outcome from a bounded-concurrency
@@ -197,16 +218,20 @@ const (
 type nodemonNodeFetchResult[T any] struct {
 	nodeName string
 	podIP    string
-	value    T
-	err      error
+	// route is the route that answered; empty when no route reached nodemon.
+	route nodemonRoute
+	value T
+	err   error
 }
 
-// fetchAllNodesConcurrently fans out fetch(ctx, podIP) across every node in
-// nodeToIP with bounded concurrency (maxConcurrentNodemonFetches), returning
-// one result per node (order matches no particular sequence). This is the
-// shared parallelization point for every NodemonClient.FetchAll* method —
-// each used to loop over nodeToIP serially, one blocking HTTP call at a
-// time (see maxConcurrentNodemonFetches' doc comment). Per-node
+// fetchAllNodesConcurrently fans out fetch across every node in nodeToIP with
+// bounded concurrency (maxConcurrentNodemonFetches), returning one result per
+// node (order matches no particular sequence). This is the shared
+// parallelization point for every NodemonClient.FetchAll* method — each used
+// to loop over nodeToIP serially, one blocking HTTP call at a time (see
+// maxConcurrentNodemonFetches' doc comment). Each node is fetched through
+// fetchFromNode, so a node whose pod IP is unreachable is retried through the
+// API-server proxy and only fails when both routes do. Per-node
 // success/failure is left to the caller to interpret and log, since each
 // FetchAll* method's failure semantics differ slightly (e.g.
 // FetchAllContainerMetrics tracks failed nodes for the kubelet fallback;
@@ -214,29 +239,75 @@ type nodemonNodeFetchResult[T any] struct {
 // failure).
 func fetchAllNodesConcurrently[T any](
 	ctx context.Context,
+	c *NodemonClient,
 	nodeToIP map[string]string,
-	fetch func(ctx context.Context, podIP string) (T, error),
+	fetch func(ctx context.Context, ep nodemonEndpoint) (T, error),
 ) []nodemonNodeFetchResult[T] {
-	names := make([]string, 0, len(nodeToIP))
-	ips := make([]string, 0, len(nodeToIP))
-	for n, ip := range nodeToIP {
-		names = append(names, n)
-		ips = append(ips, ip)
-	}
+	targets := c.targets(nodeToIP)
 
-	results := make([]nodemonNodeFetchResult[T], len(names))
+	results := make([]nodemonNodeFetchResult[T], len(targets))
 	var g errgroup.Group
 	g.SetLimit(maxConcurrentNodemonFetches)
-	for i := range names {
+	for i := range targets {
 		i := i
 		g.Go(func() error {
-			value, err := fetch(ctx, ips[i])
-			results[i] = nodemonNodeFetchResult[T]{nodeName: names[i], podIP: ips[i], value: value, err: err}
+			value, route, err := fetchFromNode(ctx, c, targets[i], fetch)
+			results[i] = nodemonNodeFetchResult[T]{
+				nodeName: targets[i].nodeName, podIP: targets[i].podIP,
+				route: route, value: value, err: err,
+			}
 			return nil // per-node failures are for the caller to interpret, never abort the fan-out
 		})
 	}
 	_ = g.Wait()
+
+	proxied := 0
+	for _, r := range results {
+		if r.route == nodemonRouteProxy {
+			proxied++
+		}
+	}
+	c.logProxiedCount(proxied, len(results))
 	return results
+}
+
+// targets pairs each discovered node's pod IP with its pod name.
+func (c *NodemonClient) targets(nodeToIP map[string]string) []nodemonTarget {
+	c.mu.RLock()
+	nodeToPod := c.nodeToPod
+	c.mu.RUnlock()
+	targets := make([]nodemonTarget, 0, len(nodeToIP))
+	for node, ip := range nodeToIP {
+		targets = append(targets, nodemonTarget{nodeName: node, podIP: ip, podName: nodeToPod[node]})
+	}
+	return targets
+}
+
+// target returns nodeName's nodemon pod, or false when none was discovered.
+func (c *NodemonClient) target(nodeToIP map[string]string, nodeName string) (nodemonTarget, bool) {
+	ip, ok := nodeToIP[nodeName]
+	if !ok {
+		return nodemonTarget{}, false
+	}
+	c.mu.RLock()
+	podName := c.nodeToPod[nodeName]
+	c.mu.RUnlock()
+	return nodemonTarget{nodeName: nodeName, podIP: ip, podName: podName}, true
+}
+
+// logProxiedCount logs, when it changes, how many nodes a sweep reached only
+// through the API-server proxy: the sign that pod-IP traffic from zxporter to
+// nodemon is blocked.
+func (c *NodemonClient) logProxiedCount(proxied, total int) {
+	c.mu.Lock()
+	previous := c.lastProxiedCount
+	c.lastProxiedCount = proxied
+	c.mu.Unlock()
+	if proxied == previous {
+		return
+	}
+	c.log.Info("Nodes whose nodemon pod is reached through the API-server proxy changed",
+		"proxied", proxied, "previous", previous, "nodes", total)
 }
 
 // NodemonClient auto-discovers zxporter-nodemon DaemonSet pods and
@@ -249,14 +320,22 @@ type NodemonClient struct {
 	httpClient *http.Client
 	log        logr.Logger
 
+	// proxy reaches nodemon pods through the API server when their pod IP is
+	// unreachable; nil leaves only the direct route.
+	proxy *nodemonProxy
+	// routes remembers which route last worked for each node.
+	routes nodemonRoutes
+
 	// cached discovery
 	mu            sync.RWMutex
 	nodeToIP      map[string]string // nodeName → podIP
+	nodeToPod     map[string]string // nodeName → pod name, for the API-server proxy
 	lastRefreshed time.Time
 
 	// state tracking
-	lastKnownCount int  // last known number of nodemon pods
-	stateLogged    bool // whether we've logged the initial state
+	lastKnownCount   int  // last known number of nodemon pods
+	stateLogged      bool // whether we've logged the initial state
+	lastProxiedCount int  // nodes the last fan-out reached only through the proxy
 }
 
 // NewNodemonClient creates a client that auto-discovers nodemon pods
@@ -273,13 +352,34 @@ func NewNodemonClient(
 		requestTimeout = defaultNodemonRequestTimeout
 	}
 	return &NodemonClient{
-		k8sClient: k8sClient,
-		namespace: namespace,
-		port:      nodemonDefaultPort,
-		httpClient: &http.Client{
-			Timeout: requestTimeout,
-		},
-		log: log.WithName("nodemon-client"),
+		k8sClient:  k8sClient,
+		namespace:  namespace,
+		port:       nodemonDefaultPort,
+		httpClient: newNodemonHTTPClient(requestTimeout),
+		log:        log.WithName("nodemon-client"),
+		proxy:      newNodemonProxy(k8sClient, namespace, requestTimeout),
+	}
+}
+
+// newNodemonHTTPClient builds the client used for every nodemon pod call:
+// requestTimeout bounds the whole exchange, nodemonConnectTimeout bounds the
+// TCP connect so an unreachable pod fails fast. It starts from
+// http.DefaultTransport's settings (proxy from environment, keep-alives,
+// HTTP/2 attempt) and lifts the default 100-connection idle pool cap, which
+// is smaller than one cycle's fan-out on a large cluster: every node is its
+// own host, so MaxIdleConnsPerHost bounds the pool per pod instead.
+func newNodemonHTTPClient(requestTimeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   nodemonConnectTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.MaxIdleConns = 0 // no total cap; see MaxIdleConnsPerHost
+	transport.MaxIdleConnsPerHost = 2
+	transport.IdleConnTimeout = nodemonIdleConnTimeout
+	return &http.Client{
+		Timeout:   requestTimeout,
+		Transport: transport,
 	}
 }
 
@@ -303,9 +403,11 @@ func (c *NodemonClient) refreshCache(ctx context.Context) (map[string]string, er
 	}
 
 	nodeToIP := make(map[string]string)
+	nodeToPod := make(map[string]string)
 	for _, pod := range pods.Items {
 		if pod.Status.PodIP != "" && pod.Spec.NodeName != "" {
 			nodeToIP[pod.Spec.NodeName] = pod.Status.PodIP
+			nodeToPod[pod.Spec.NodeName] = pod.Name
 		}
 	}
 
@@ -313,6 +415,7 @@ func (c *NodemonClient) refreshCache(ctx context.Context) (map[string]string, er
 
 	c.mu.Lock()
 	c.nodeToIP = nodeToIP
+	c.nodeToPod = nodeToPod
 	c.lastRefreshed = time.Now()
 	previousCount := c.lastKnownCount
 	wasLogged := c.stateLogged
@@ -377,25 +480,21 @@ func (c *NodemonClient) FetchMetricsByNode(
 		return nil, err
 	}
 
-	podIP, ok := nodeToIP[nodeName]
+	target, ok := c.target(nodeToIP, nodeName)
 	if !ok {
 		return nil, nil
 	}
 
-	url := fmt.Sprintf("http://%s:%d/container/metrics", podIP, c.port)
-	return c.fetchMetrics(ctx, url)
+	metrics, _, err := fetchFromNode(ctx, c, target, c.fetchMetrics)
+	return metrics, err
 }
 
+// fetchMetrics fetches GPU metrics from a single nodemon pod's /container/metrics endpoint.
 func (c *NodemonClient) fetchMetrics(
 	ctx context.Context,
-	url string,
+	ep nodemonEndpoint,
 ) ([]NodemonMetric, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, "/container/metrics")
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request to nodemon failed: %w", err)
 	}
@@ -417,14 +516,9 @@ func (c *NodemonClient) fetchMetrics(
 // fetchContainerMetrics fetches from a single nodemon pod's /v2/container/metrics endpoint.
 func (c *NodemonClient) fetchContainerMetrics(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) ([]UnifiedContainerMetric, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v2/container/metrics", nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, "/v2/container/metrics")
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request to nodemon failed: %w", err)
 	}
@@ -458,10 +552,7 @@ func (c *NodemonClient) FetchAllContainerMetrics(ctx context.Context) ([]Unified
 		return nil, nil, nil
 	}
 
-	results := fetchAllNodesConcurrently(ctx, nodeToIP, func(ctx context.Context, podIP string) ([]UnifiedContainerMetric, error) {
-		baseURL := fmt.Sprintf("http://%s:%d", podIP, c.port)
-		return c.fetchContainerMetrics(ctx, baseURL)
-	})
+	results := fetchAllNodesConcurrently(ctx, c, nodeToIP, c.fetchContainerMetrics)
 
 	var allMetrics []UnifiedContainerMetric
 	failedNodes := make(map[string]struct{})
@@ -485,14 +576,9 @@ func (c *NodemonClient) FetchAllContainerMetrics(ctx context.Context) ([]Unified
 // fetchNodeMetrics fetches from a single nodemon pod's /node/metrics endpoint.
 func (c *NodemonClient) fetchNodeMetrics(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) (*UnifiedNodeMetric, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/node/metrics", nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, "/node/metrics")
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request to nodemon failed: %w", err)
 	}
@@ -521,26 +607,21 @@ func (c *NodemonClient) FetchNodeMetricsByNode(
 		return nil, err
 	}
 
-	podIP, ok := nodeToIP[nodeName]
+	target, ok := c.target(nodeToIP, nodeName)
 	if !ok {
 		return nil, nil
 	}
 
-	baseURL := fmt.Sprintf("http://%s:%d", podIP, c.port)
-	return c.fetchNodeMetrics(ctx, baseURL)
+	metric, _, err := fetchFromNode(ctx, c, target, c.fetchNodeMetrics)
+	return metric, err
 }
 
 // fetchPVCMetrics fetches from a single nodemon pod's /pvc/metrics endpoint.
 func (c *NodemonClient) fetchPVCMetrics(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) ([]UnifiedPVCMetric, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/pvc/metrics", nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, "/pvc/metrics")
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request to nodemon failed: %w", err)
 	}
@@ -569,10 +650,7 @@ func (c *NodemonClient) FetchAllPVCMetrics(ctx context.Context) ([]UnifiedPVCMet
 		return nil, nil
 	}
 
-	results := fetchAllNodesConcurrently(ctx, nodeToIP, func(ctx context.Context, podIP string) ([]UnifiedPVCMetric, error) {
-		baseURL := fmt.Sprintf("http://%s:%d", podIP, c.port)
-		return c.fetchPVCMetrics(ctx, baseURL)
-	})
+	results := fetchAllNodesConcurrently(ctx, c, nodeToIP, c.fetchPVCMetrics)
 
 	var allMetrics []UnifiedPVCMetric
 	for _, r := range results {

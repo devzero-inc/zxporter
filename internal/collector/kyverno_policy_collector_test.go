@@ -57,6 +57,7 @@ func TestKyvernoPolicyCollector_ProcessPolicy(t *testing.T) {
 	processed := c.processPolicy(clusterPolicyFixture())
 
 	assert.Equal(t, "ClusterPolicy", processed["kind"])
+	assert.Equal(t, "kyverno.io/v1", processed["apiVersion"])
 	assert.Equal(t, "require-labels", processed["name"])
 	assert.Equal(t, "", processed["namespace"])
 	assert.Equal(t, "cp-uid-1", processed["uid"])
@@ -104,6 +105,7 @@ func TestKyvernoPolicyCollector_ProcessPolicy_DefaultsAndKindFallback(t *testing
 	// Namespaced object without kind falls back to Policy; background
 	// defaults to true when unset.
 	assert.Equal(t, "Policy", processed["kind"])
+	assert.Equal(t, "kyverno.io/v1", processed["apiVersion"])
 	assert.Equal(t, "team-a", processed["namespace"])
 	assert.Equal(t, true, processed["background"])
 	assert.Equal(t, 0, processed["ruleCount"])

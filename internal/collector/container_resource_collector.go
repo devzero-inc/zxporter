@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devzero-inc/zxporter/internal/health"
 	telemetry_logger "github.com/devzero-inc/zxporter/internal/logger"
 	"github.com/devzero-inc/zxporter/internal/nodemon"
 	"github.com/devzero-inc/zxporter/internal/version"
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,8 +92,17 @@ type ContainerResourceCollector struct {
 	logger          logr.Logger
 	metrics         *TelemetryMetrics
 	telemetryLogger telemetry_logger.Logger
-	mu              sync.RWMutex
-	throttle        throttleTracker
+	// healthManager receives the per-cycle nodemon_coverage status; nil until
+	// SetHealthManager (see nodemon_coverage.go).
+	healthManager *health.HealthManager
+
+	// coverageDegradedStreak counts consecutive cycles whose nodemon coverage
+	// was below threshold; see nodemonCoverageDegradedCycles. Only the
+	// collection loop goroutine touches it.
+	coverageDegradedStreak int
+
+	mu       sync.RWMutex
+	throttle throttleTracker
 	// nodemonContainerMetricsCache holds pre-fetched container metrics from nodemon,
 	// indexed by "namespace/podName", refreshed once per collection cycle.
 	nodemonContainerMetricsCache map[string][]UnifiedContainerMetric
@@ -290,6 +301,7 @@ func (c *ContainerResourceCollector) collectAllContainerResources(ctx context.Co
 	// (CPU/memory) and the nodemonContainerMetricsCache (network/IO/throttle/GPU
 	// lookups) from the same result (see #9417); the runtime section is indexed
 	// further below.
+	fetchStart := time.Now()
 	snapshot, err := c.nodemonClient.FetchAllContainerSnapshots(ctx)
 	if err != nil {
 		if c.telemetryLogger != nil {
@@ -307,6 +319,12 @@ func (c *ContainerResourceCollector) collectAllContainerResources(ctx context.Co
 			)
 		}
 		c.logger.Error(err, "Failed to get pod metrics", "source", "nodemon")
+		// Neither nodemon nor the kubelet fallback ran, so every node with pods
+		// got no metrics this cycle; report that rather than keep the last
+		// cycle's verdict.
+		cov := computeNodemonCoverage(podByKey, nil, nil, nil, time.Since(fetchStart))
+		cov.DiscoveryFailed = true
+		c.reportNodemonCoverage(cov)
 		return
 	}
 	allContainerMetrics := snapshot.ContainerMetrics
@@ -315,7 +333,16 @@ func (c *ContainerResourceCollector) collectAllContainerResources(ctx context.Co
 	// Kubelet fallback: for any node that has pods but no nodemon pod — OR where
 	// the nodemon pod is Running but failed to serve metrics — scrape the kubelet
 	// Summary API directly so those containers still get CPU/memory metrics.
-	allContainerMetrics = append(allContainerMetrics, c.fallbackContainerMetrics(ctx, failedNodes)...)
+	fallbackMetrics := c.fallbackContainerMetrics(ctx, failedNodes)
+	allContainerMetrics = append(allContainerMetrics, fallbackMetrics...)
+	if nodemonNodes, err := c.nodemonClient.CoveredNodes(ctx); err == nil {
+		cov := computeNodemonCoverage(
+			podByKey, nodemonNodes, failedNodes, fallbackMetrics, time.Since(fetchStart))
+		if cov.NodemonPods == 0 {
+			c.classifyNoRunningNodemon(ctx, &cov)
+		}
+		c.reportNodemonCoverage(cov)
+	}
 
 	podMetricsList := buildPodMetricsListFromContainerMetrics(allContainerMetrics)
 	c.nodemonContainerMetricsCache = indexContainerMetricsByPod(allContainerMetrics)
@@ -683,7 +710,8 @@ func (c *ContainerResourceCollector) processContainerMetrics(
 		MemoryRssBytes:   int64(mem.rss),
 
 		// Runtime-aware cgroup counters (Plane 0), from the same single lookup.
-		// Zero when the container is not in the nodemon cache.
+		// Zero when the container is not in the nodemon cache or came from the
+		// kubelet fallback; RuntimeCountersMissing marks those.
 		CfsPeriods:             mem.cfsPeriods,
 		CfsThrottledPeriods:    mem.cfsThrottledPeriods,
 		CfsThrottledUsec:       mem.cfsThrottledUsec,
@@ -691,6 +719,9 @@ func (c *ContainerResourceCollector) processContainerMetrics(
 		CpuPressureSomeUsec:    mem.cpuPressureSomeUsec,
 		MemoryPressureSomeUsec: mem.memoryPressureSomeUsec,
 		MemoryPressureFullUsec: mem.memoryPressureFullUsec,
+		// A container with no cache entry, or one the kubelet fallback
+		// supplied, has no counters: say so instead of sending zeros as data.
+		RuntimeCountersMissing: !mem.found || mem.countersMissing,
 
 		// Resource requests and limits
 		CpuRequestMillis:   cpuRequestMillis,
@@ -855,13 +886,24 @@ func buildPodMetricsListFromContainerMetrics(allMetrics []UnifiedContainerMetric
 	return result
 }
 
+// maxConcurrentKubeletFallbackFetches bounds how many kubelet Summary API
+// calls (through the API-server node proxy) fallbackContainerMetrics runs at
+// once. The fallback used to walk uncovered nodes one at a time, so a cluster
+// where nodemon is unreachable on most nodes paid one proxy round trip per
+// node, serially, on every collection cycle (up to the 15s
+// defaultKubeletFallbackTimeout each). Matches maxConcurrentNodemonFetches:
+// the API server, not the kubelets, takes this load, and 20 in-flight GETs is
+// well inside its priority-and-fairness budget.
+const maxConcurrentKubeletFallbackFetches = 20
+
 // fallbackContainerMetrics scrapes the kubelet Summary API for any node that
 // needs it, returning per-container CPU/memory metrics so those nodes are not
 // metrics blind spots. A node needs fallback if:
 //   - it has no running nodemon pod at all (not in CoveredNodes), OR
 //   - it has a Running nodemon pod that failed to serve metrics (in nodemonFailedNodes)
 //
-// Errors are logged per-node and skipped.
+// Nodes are fetched concurrently (at most maxConcurrentKubeletFallbackFetches
+// at a time). Errors are logged per-node and skipped.
 func (c *ContainerResourceCollector) fallbackContainerMetrics(ctx context.Context, nodemonFailedNodes map[string]struct{}) []UnifiedContainerMetric {
 	if c.podInformer == nil {
 		return nil
@@ -894,13 +936,32 @@ func (c *ContainerResourceCollector) fallbackContainerMetrics(ctx context.Contex
 		return nil
 	}
 
-	var fallback []UnifiedContainerMetric
+	nodes := make([]string, 0, len(uncovered))
 	for node := range uncovered {
-		metrics, err := c.kubeletClient.FetchContainerMetricsByNode(ctx, node)
-		if err != nil {
-			c.logger.V(1).Info("Kubelet container-metrics fallback failed", "node", node, "error", err)
-			continue
-		}
+		nodes = append(nodes, node)
+	}
+
+	// One API-server node-proxy call per uncovered node, bounded-concurrent:
+	// each goroutine writes only its own slot of perNode, so the results need
+	// no lock and are flattened after Wait.
+	perNode := make([][]UnifiedContainerMetric, len(nodes))
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentKubeletFallbackFetches)
+	for i, node := range nodes {
+		g.Go(func() error {
+			metrics, err := c.kubeletClient.FetchContainerMetricsByNode(ctx, node)
+			if err != nil {
+				c.logger.V(1).Info("Kubelet container-metrics fallback failed", "node", node, "error", err)
+				return nil // one node's failure never drops the others
+			}
+			perNode[i] = metrics
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	var fallback []UnifiedContainerMetric
+	for _, metrics := range perNode {
 		fallback = append(fallback, metrics...)
 	}
 	if len(fallback) > 0 {
@@ -1144,6 +1205,12 @@ func (c *ContainerResourceCollector) Stop() error {
 	// declaration.
 	c.loopWG.Wait()
 
+	// No cycle runs past this point, so drop the coverage component: a
+	// stopped collector must not leave its last verdict in the heartbeat.
+	if c.healthManager != nil {
+		c.healthManager.Deregister(health.ComponentNodemonCoverage)
+	}
+
 	// 3. Close the batchChan (input to the batcher).
 	if c.batchChan != nil {
 		close(c.batchChan)
@@ -1253,6 +1320,9 @@ type containerMemoryBreakdown struct {
 	swap       uint64
 	rss        uint64
 	found      bool
+	// countersMissing is true when the cache entry came from the kubelet
+	// fallback, which carries no cgroup counters.
+	countersMissing bool
 
 	// Runtime-aware cgroup counters (Plane 0), carried on the same nodemon cache
 	// entry so they ride the single lookup below rather than a second scan.
@@ -1267,8 +1337,9 @@ type containerMemoryBreakdown struct {
 
 // getContainerMemoryBreakdown returns the memory working-set, true usage, cache,
 // swap, and RSS for a container from the pre-fetched nodemon cache. found is false
-// when the container is not in the cache (e.g. kubelet-fallback nodes, which are
-// not indexed here).
+// when the container is not in the cache. Kubelet-fallback containers are in the
+// cache too (found is true), with countersMissing set because the Summary API has
+// no cgroup counters.
 func (c *ContainerResourceCollector) getContainerMemoryBreakdown(namespace, podName, containerName string) containerMemoryBreakdown {
 	if c.nodemonContainerMetricsCache == nil {
 		return containerMemoryBreakdown{}
@@ -1287,6 +1358,7 @@ func (c *ContainerResourceCollector) getContainerMemoryBreakdown(namespace, podN
 				swap:                   m.MemorySwapBytes,
 				rss:                    m.MemoryRSSBytes,
 				found:                  true,
+				countersMissing:        m.RuntimeCountersMissing,
 				cfsPeriods:             m.CfsPeriods,
 				cfsThrottledPeriods:    m.CfsThrottledPeriods,
 				cfsThrottledUsec:       m.CfsThrottledUsec,

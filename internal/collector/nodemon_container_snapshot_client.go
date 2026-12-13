@@ -52,10 +52,7 @@ func (c *NodemonClient) FetchAllContainerSnapshots(
 		return output, nil
 	}
 
-	results := fetchAllNodesConcurrently(ctx, nodeToIP, func(ctx context.Context, podIP string) (containerNodeSnapshot, error) {
-		baseURL := fmt.Sprintf("http://%s:%d", podIP, c.port)
-		return c.fetchContainerSnapshot(ctx, baseURL)
-	})
+	results := fetchAllNodesConcurrently(ctx, c, nodeToIP, c.fetchContainerSnapshot)
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].nodeName < results[j].nodeName
 	})
@@ -63,7 +60,7 @@ func (c *NodemonClient) FetchAllContainerSnapshots(
 	for _, result := range results {
 		if result.err != nil {
 			output.FailedContainerNodes[result.nodeName] = struct{}{}
-			c.log.Error(result.err, "Failed to fetch container snapshot from nodemon pod",
+			c.log.Error(result.err, "Failed to fetch container snapshot from nodemon pod over every route",
 				"node", result.nodeName, "podIP", result.podIP)
 			continue
 		}
@@ -94,28 +91,23 @@ func (c *NodemonClient) FetchAllContainerSnapshots(
 
 func (c *NodemonClient) fetchContainerSnapshot(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) (containerNodeSnapshot, error) {
-	snapshot, err := c.fetchCompositeContainerSnapshot(ctx, baseURL)
+	snapshot, err := c.fetchCompositeContainerSnapshot(ctx, ep)
 	if err == nil {
 		return snapshot, nil
 	}
 	if _, fallback := fallbackReasonFromError(err); !fallback {
 		return containerNodeSnapshot{}, err
 	}
-	return c.fetchLegacyContainerSnapshot(ctx, baseURL), nil
+	return c.fetchLegacyContainerSnapshot(ctx, ep), nil
 }
 
 func (c *NodemonClient) fetchCompositeContainerSnapshot(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) (containerNodeSnapshot, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+containerSnapshotPath, nil)
-	if err != nil {
-		return containerNodeSnapshot{}, fmt.Errorf("creating container snapshot request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, containerSnapshotPath)
 	if err != nil {
 		return containerNodeSnapshot{}, fmt.Errorf("HTTP request to nodemon container snapshot failed: %w", err)
 	}
@@ -156,16 +148,16 @@ func (c *NodemonClient) fetchCompositeContainerSnapshot(
 
 func (c *NodemonClient) fetchLegacyContainerSnapshot(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) containerNodeSnapshot {
 	result := containerNodeSnapshot{usedLegacy: true}
 	var group errgroup.Group
 	group.Go(func() error {
-		result.containerMetrics, result.containerErr = c.fetchContainerMetrics(ctx, baseURL)
+		result.containerMetrics, result.containerErr = c.fetchContainerMetrics(ctx, ep)
 		return nil
 	})
 	group.Go(func() error {
-		result.runtimeMetrics, result.runtimeErr = c.fetchRuntimeMetrics(ctx, baseURL+"/container/runtime-metrics")
+		result.runtimeMetrics, result.runtimeErr = c.fetchRuntimeMetrics(ctx, ep)
 		return nil
 	})
 	_ = group.Wait()

@@ -73,7 +73,7 @@ func TestNodemonClient_FetchContainerMetrics(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchContainerMetrics(t.Context(), srv.URL)
+	got, err := client.fetchContainerMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err != nil {
 		t.Fatalf("fetchContainerMetrics returned error: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestNodemonClient_FetchContainerMetrics_HTTPError(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchContainerMetrics(t.Context(), srv.URL)
+	got, err := client.fetchContainerMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err == nil {
 		t.Fatal("expected error for non-200 status, got nil")
 	}
@@ -176,7 +176,7 @@ func TestNodemonClient_FetchNodeMetrics(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchNodeMetrics(t.Context(), srv.URL)
+	got, err := client.fetchNodeMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err != nil {
 		t.Fatalf("fetchNodeMetrics returned error: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestNodemonClient_FetchNodeMetrics_HTTPError(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchNodeMetrics(t.Context(), srv.URL)
+	got, err := client.fetchNodeMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err == nil {
 		t.Fatal("expected error for non-200 status, got nil")
 	}
@@ -258,7 +258,7 @@ func TestNodemonClient_FetchPVCMetrics(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchPVCMetrics(t.Context(), srv.URL)
+	got, err := client.fetchPVCMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err != nil {
 		t.Fatalf("fetchPVCMetrics returned error: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestNodemonClient_FetchPVCMetrics_Empty(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchPVCMetrics(t.Context(), srv.URL)
+	got, err := client.fetchPVCMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err != nil {
 		t.Fatalf("fetchPVCMetrics returned error for empty response: %v", err)
 	}
@@ -325,7 +325,7 @@ func TestNodemonClient_FetchPVCMetrics_HTTPError(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestNodemonClient(t)
-	got, err := client.fetchPVCMetrics(t.Context(), srv.URL)
+	got, err := client.fetchPVCMetrics(t.Context(), testDirectEndpoint(client, srv.URL))
 	if err == nil {
 		t.Fatal("expected error for non-200 status, got nil")
 	}

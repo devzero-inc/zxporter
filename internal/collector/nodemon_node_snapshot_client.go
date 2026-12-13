@@ -41,13 +41,22 @@ func (c *NodemonClient) FetchNodeSnapshotByNode(
 		return nil, err
 	}
 
-	podIP, ok := nodeToIP[nodeName]
+	target, ok := c.target(nodeToIP, nodeName)
 	if !ok {
 		return nil, nil
 	}
 
-	baseURL := fmt.Sprintf("http://%s:%d", podIP, c.port)
-	snapshot, err := c.fetchNodeSnapshot(ctx, baseURL)
+	snapshot, _, err := fetchFromNode(ctx, c, target, c.fetchNodeSnapshotOrLegacy)
+	return snapshot, err
+}
+
+// fetchNodeSnapshotOrLegacy fetches the composite snapshot over ep, falling
+// back to the legacy endpoints on the same route when nodemon predates it.
+func (c *NodemonClient) fetchNodeSnapshotOrLegacy(
+	ctx context.Context,
+	ep nodemonEndpoint,
+) (*NodeCollectionSnapshot, error) {
+	snapshot, err := c.fetchNodeSnapshot(ctx, ep)
 	if err == nil {
 		return snapshot, nil
 	}
@@ -56,19 +65,14 @@ func (c *NodemonClient) FetchNodeSnapshotByNode(
 	if !fallback {
 		return nil, err
 	}
-	return c.fetchLegacyNodeSnapshot(ctx, baseURL, reason)
+	return c.fetchLegacyNodeSnapshot(ctx, ep, reason)
 }
 
 func (c *NodemonClient) fetchNodeSnapshot(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 ) (*NodeCollectionSnapshot, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+nodeSnapshotPath, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating node snapshot request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.get(ctx, ep, nodeSnapshotPath)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request to nodemon node snapshot failed: %w", err)
 	}
@@ -116,7 +120,7 @@ func (c *NodemonClient) fetchNodeSnapshot(
 
 func (c *NodemonClient) fetchLegacyNodeSnapshot(
 	ctx context.Context,
-	baseURL string,
+	ep nodemonEndpoint,
 	reason snapshotFallbackReason,
 ) (*NodeCollectionSnapshot, error) {
 	result := &NodeCollectionSnapshot{
@@ -131,11 +135,11 @@ func (c *NodemonClient) fetchLegacyNodeSnapshot(
 	var gpuErr error
 	var group errgroup.Group
 	group.Go(func() error {
-		nodeMetric, nodeErr = c.fetchNodeMetrics(ctx, baseURL)
+		nodeMetric, nodeErr = c.fetchNodeMetrics(ctx, ep)
 		return nil
 	})
 	group.Go(func() error {
-		gpuMetrics, gpuErr = c.fetchMetrics(ctx, baseURL+"/container/metrics")
+		gpuMetrics, gpuErr = c.fetchMetrics(ctx, ep)
 		return nil
 	})
 	_ = group.Wait()

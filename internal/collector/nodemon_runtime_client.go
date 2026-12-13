@@ -34,10 +34,7 @@ func (c *NodemonClient) FetchAllRuntimeMetrics(ctx context.Context) (NodemonRunt
 		return NodemonRuntimeMetrics{}, nil
 	}
 
-	results := fetchAllNodesConcurrently(ctx, nodeToIP, func(ctx context.Context, podIP string) (NodemonRuntimeMetrics, error) {
-		url := fmt.Sprintf("http://%s:%d/container/runtime-metrics", podIP, c.port)
-		return c.fetchRuntimeMetrics(ctx, url)
-	})
+	results := fetchAllNodesConcurrently(ctx, c, nodeToIP, c.fetchRuntimeMetrics)
 
 	var all NodemonRuntimeMetrics
 	for _, r := range results {
@@ -56,13 +53,8 @@ func (c *NodemonClient) FetchAllRuntimeMetrics(ctx context.Context) (NodemonRunt
 	return all, nil
 }
 
-func (c *NodemonClient) fetchRuntimeMetrics(ctx context.Context, url string) (NodemonRuntimeMetrics, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return NodemonRuntimeMetrics{}, fmt.Errorf("creating request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
+func (c *NodemonClient) fetchRuntimeMetrics(ctx context.Context, ep nodemonEndpoint) (NodemonRuntimeMetrics, error) {
+	resp, err := c.get(ctx, ep, "/container/runtime-metrics")
 	if err != nil {
 		return NodemonRuntimeMetrics{}, fmt.Errorf("HTTP request to nodemon failed: %w", err)
 	}

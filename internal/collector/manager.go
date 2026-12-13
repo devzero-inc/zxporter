@@ -135,6 +135,15 @@ func (m *CollectionManager) RegisterCollector(collector ResourceCollector) error
 	m.collectors[collectorType] = collector
 	m.publishCollectorViewLocked()
 
+	// Collectors that report their own health component (the container
+	// resource collector's nodemon_coverage) get the HealthManager here, so
+	// every construction site is covered without threading it through each.
+	if hr, ok := collector.(interface {
+		SetHealthManager(*health.HealthManager)
+	}); ok && m.healthManager != nil {
+		hr.SetHealthManager(m.healthManager)
+	}
+
 	// Initialize wait group for this collector type if it doesn't exist
 	if _, exists := m.processorWg[collectorType]; !exists {
 		m.processorWg[collectorType] = &sync.WaitGroup{}

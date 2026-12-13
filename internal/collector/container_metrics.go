@@ -37,6 +37,11 @@ type ContainerMetricsSnapshot struct {
 	CpuPressureSomeUsec    int64 `json:"cpuPressureSomeUsec,omitempty"`
 	MemoryPressureSomeUsec int64 `json:"memoryPressureSomeUsec,omitempty"`
 	MemoryPressureFullUsec int64 `json:"memoryPressureFullUsec,omitempty"`
+	// RuntimeCountersMissing is true when the counters above are unknown rather
+	// than zero: this container's node was read through the kubelet fallback,
+	// not nodemon. Omitted when false, so dakr reads an agent that predates the
+	// field exactly as before.
+	RuntimeCountersMissing bool `json:"runtimeCountersMissing,omitempty"`
 
 	// Resource requests and limits
 	CpuRequestMillis   int64 `json:"cpuRequestMillis"`

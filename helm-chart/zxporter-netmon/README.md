@@ -61,6 +61,8 @@ Kubernetes: `>=1.31.0-0`
 | containerRedMetricsResources.requests.memory | string | `"128Mi"` |  |
 | dnsPolicy | string | `"ClusterFirstWithHostNet"` |  |
 | fullnameOverride | string | `""` |  |
+| global.edgeMachines.apiServer | string | `""` |  |
+| global.edgeMachines.enabled | bool | `false` |  |
 | hostNetwork | bool | `true` |  |
 | image.pullPolicy | string | `"IfNotPresent"` |  |
 | image.repository | string | `"devzeroinc/zxporter-netmon"` |  |
