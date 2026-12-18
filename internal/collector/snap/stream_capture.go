@@ -328,6 +328,7 @@ func (c *ClusterSnapshotter) streamSources() []snapshotSource {
 		{rt: gen.ResourceType_RESOURCE_TYPE_KEDA_SCALED_OBJECT, name: "kedascaledobjects", walk: optionalWalk(c.metadataWalk(schema.GroupVersionResource{Group: "keda.sh", Version: "v1alpha1", Resource: "scaledobjects"}, true, nil))},
 		{rt: gen.ResourceType_RESOURCE_TYPE_CSI_STORAGE_CAPACITY, name: "csistoragecapacities", walk: c.metadataWalk(schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "csistoragecapacities"}, true, nil)},
 		{rt: gen.ResourceType_RESOURCE_TYPE_CNPG_CLUSTER, name: "cnpgclusters", walk: optionalWalk(c.metadataWalk(schema.GroupVersionResource{Group: "postgresql.cnpg.io", Version: "v1", Resource: "clusters"}, true, nil))},
+		{rt: gen.ResourceType_RESOURCE_TYPE_WORKER_DEPLOYMENT, name: "workerdeployments", walk: optionalWalk(c.metadataWalk(schema.GroupVersionResource{Group: "workers.cursor.com", Version: "v1", Resource: "workerdeployments"}, true, nil))},
 
 		// Cluster-scoped types.
 		{rt: gen.ResourceType_RESOURCE_TYPE_PERSISTENT_VOLUME, name: "persistentvolumes", walk: c.metadataWalk(core("persistentvolumes"), false, nil)},

@@ -974,6 +974,23 @@ spec:
                     items:
                       type: string
                     type: array
+                  excludedWorkerDeployments:
+                    description: Cursor WorkerDeployment (workers.cursor.com) Exclusions
+                    items:
+                      description: ExcludedWorkerDeployment identifies a Cursor WorkerDeployment
+                        to exclude from collection
+                      properties:
+                        name:
+                          description: Name is the WorkerDeployment's name
+                          type: string
+                        namespace:
+                          description: Namespace is the WorkerDeployment's namespace
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      type: object
+                    type: array
                 type: object
               policies:
                 description: Policies defines collection behavior

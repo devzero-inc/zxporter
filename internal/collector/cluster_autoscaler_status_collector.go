@@ -82,6 +82,10 @@ type ClusterAutoscalerStatusCollector struct {
 	// memory.
 	streaks map[string]*casBlockStreak
 
+	// managed is, per node group name, the state of its NodeGroupAutoscaled re-sends.
+	// Guarded by mu, and pruned every sweep to the groups the document still lists.
+	managed map[string]*casManagedGroupState
+
 	// sweepWG tracks the ticker goroutine, so Stop can wait for sweepLoop to actually exit
 	// before returning. It does NOT by itself make the batchChan close safe — see chanMu.
 	sweepWG sync.WaitGroup
@@ -129,6 +133,15 @@ type casBlockStreak struct {
 	seen bool
 }
 
+// casManagedGroupState is one node group's NodeGroupAutoscaled re-send state.
+type casManagedGroupState struct {
+	// lastEmitted is when this group's observation last went on the wire.
+	lastEmitted time.Time
+	// count is the number of emissions so far. It only rises: dakr reads max(count) per
+	// UID, and the UID is fixed per group.
+	count int32
+}
+
 // casStreakKey identifies the thing being blocked. Reason is part of it because dakr
 // aggregates by reason: a block that changes classification is a different streak, and
 // folding both under one UID would make one of the two invisible.
@@ -162,6 +175,7 @@ func NewClusterAutoscalerStatusCollector(
 		reEmitInterval:  casDefaultReEmitInterval,
 		now:             time.Now,
 		streaks:         make(map[string]*casBlockStreak),
+		managed:         make(map[string]*casManagedGroupState),
 	}
 }
 
@@ -307,6 +321,48 @@ func (c *ClusterAutoscalerStatusCollector) sweep(configMap *corev1.ConfigMap) {
 	}
 
 	c.pruneStreaks()
+
+	c.emitManagedNodeGroups(result.NodeGroups, result.ObservedAt, now)
+}
+
+// emitManagedNodeGroups sends a NodeGroupAutoscaled observation for each listed node
+// group that is due (once per reEmitInterval), and forgets the groups the document no
+// longer lists, so a group that comes back starts sending at once.
+func (c *ClusterAutoscalerStatusCollector) emitManagedNodeGroups(
+	groups []casManagedNodeGroup,
+	observedAt time.Time,
+	now time.Time,
+) {
+	listed := make(map[string]bool, len(groups))
+	due := make([]casManagedNodeGroup, 0, len(groups))
+	counts := make([]int32, 0, len(groups))
+
+	c.mu.Lock()
+	for _, group := range groups {
+		listed[group.Name] = true
+		state, known := c.managed[group.Name]
+		if !known {
+			state = &casManagedGroupState{}
+			c.managed[group.Name] = state
+		}
+		if !state.lastEmitted.IsZero() && now.Sub(state.lastEmitted) < c.reEmitInterval {
+			continue
+		}
+		state.lastEmitted = now
+		state.count++
+		due = append(due, group)
+		counts = append(counts, state.count)
+	}
+	for name := range c.managed {
+		if !listed[name] {
+			delete(c.managed, name)
+		}
+	}
+	c.mu.Unlock()
+
+	for i, group := range due {
+		c.send(casNodeGroupAutoscaledEvent(group, observedAt, counts[i]), now)
+	}
 }
 
 // cachedStatusConfigMap returns the informer's copy of the status ConfigMap, or nil when
@@ -393,6 +449,11 @@ func (c *ClusterAutoscalerStatusCollector) emitBlockObservation(
 		"reason", observation.Reason,
 		"count", count)
 
+	c.send(event, now)
+}
+
+// send puts one synthesized event on the batch channel, unless the collector stopped.
+func (c *ClusterAutoscalerStatusCollector) send(event *enrichedEvent, now time.Time) {
 	c.chanMu.RLock()
 	defer c.chanMu.RUnlock()
 	if c.stopped {
@@ -427,6 +488,7 @@ func (c *ClusterAutoscalerStatusCollector) forgetAllStreaks() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.streaks = make(map[string]*casBlockStreak)
+	c.managed = make(map[string]*casManagedGroupState)
 }
 
 // Stop halts the collector.

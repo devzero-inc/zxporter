@@ -64,6 +64,9 @@ const (
 	// K8SServiceGetAllWorkloadLabelsProcedure is the fully-qualified name of the K8SService's
 	// GetAllWorkloadLabels RPC.
 	K8SServiceGetAllWorkloadLabelsProcedure = "/api.v1.K8SService/GetAllWorkloadLabels"
+	// K8SServiceGetAllNamespaceLabelsProcedure is the fully-qualified name of the K8SService's
+	// GetAllNamespaceLabels RPC.
+	K8SServiceGetAllNamespaceLabelsProcedure = "/api.v1.K8SService/GetAllNamespaceLabels"
 	// K8SServiceGetAllNodeGroupNamesProcedure is the fully-qualified name of the K8SService's
 	// GetAllNodeGroupNames RPC.
 	K8SServiceGetAllNodeGroupNamesProcedure = "/api.v1.K8SService/GetAllNodeGroupNames"
@@ -246,6 +249,8 @@ type K8SServiceClient interface {
 	GetAllWorkloadNames(context.Context, *connect.Request[v1.GetAllWorkloadNamesRequest]) (*connect.Response[v1.GetAllWorkloadNamesResponse], error)
 	// GetAllWorkloadLabels returns all workload labels for a team ID; if cluster list is empty, returns all.
 	GetAllWorkloadLabels(context.Context, *connect.Request[v1.GetAllWorkloadLabelsRequest]) (*connect.Response[v1.GetAllWorkloadLabelsResponse], error)
+	// GetAllNamespaceLabels returns the labels of live namespaces for a team ID, as key=value; if cluster list is empty, returns all.
+	GetAllNamespaceLabels(context.Context, *connect.Request[v1.GetAllNamespaceLabelsRequest]) (*connect.Response[v1.GetAllNamespaceLabelsResponse], error)
 	// GetAllNodeGroupNames retrieves list of node group names by cluster
 	GetAllNodeGroupNames(context.Context, *connect.Request[v1.GetAllNodeGroupNamesRequest]) (*connect.Response[v1.GetAllNodeGroupNamesResponse], error)
 	MetadataForWorkloads(context.Context, *connect.Request[v1.MetadataForWorkloadsRequest]) (*connect.Response[v1.MetadataForWorkloadsResponse], error)
@@ -424,6 +429,11 @@ func NewK8SServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 		getAllWorkloadLabels: connect.NewClient[v1.GetAllWorkloadLabelsRequest, v1.GetAllWorkloadLabelsResponse](
 			httpClient,
 			baseURL+K8SServiceGetAllWorkloadLabelsProcedure,
+			opts...,
+		),
+		getAllNamespaceLabels: connect.NewClient[v1.GetAllNamespaceLabelsRequest, v1.GetAllNamespaceLabelsResponse](
+			httpClient,
+			baseURL+K8SServiceGetAllNamespaceLabelsProcedure,
 			opts...,
 		),
 		getAllNodeGroupNames: connect.NewClient[v1.GetAllNodeGroupNamesRequest, v1.GetAllNodeGroupNamesResponse](
@@ -676,6 +686,7 @@ type k8SServiceClient struct {
 	listNamespacesByCluster          *connect.Client[v1.ListNamespacesByClusterRequest, v1.ListNamespacesByClusterResponse]
 	getAllWorkloadNames              *connect.Client[v1.GetAllWorkloadNamesRequest, v1.GetAllWorkloadNamesResponse]
 	getAllWorkloadLabels             *connect.Client[v1.GetAllWorkloadLabelsRequest, v1.GetAllWorkloadLabelsResponse]
+	getAllNamespaceLabels            *connect.Client[v1.GetAllNamespaceLabelsRequest, v1.GetAllNamespaceLabelsResponse]
 	getAllNodeGroupNames             *connect.Client[v1.GetAllNodeGroupNamesRequest, v1.GetAllNodeGroupNamesResponse]
 	metadataForWorkloads             *connect.Client[v1.MetadataForWorkloadsRequest, v1.MetadataForWorkloadsResponse]
 	getNodeGroups                    *connect.Client[v1.GetNodeGroupsRequest, v1.GetNodeGroupsResponse]
@@ -775,6 +786,11 @@ func (c *k8SServiceClient) GetAllWorkloadNames(ctx context.Context, req *connect
 // GetAllWorkloadLabels calls api.v1.K8SService.GetAllWorkloadLabels.
 func (c *k8SServiceClient) GetAllWorkloadLabels(ctx context.Context, req *connect.Request[v1.GetAllWorkloadLabelsRequest]) (*connect.Response[v1.GetAllWorkloadLabelsResponse], error) {
 	return c.getAllWorkloadLabels.CallUnary(ctx, req)
+}
+
+// GetAllNamespaceLabels calls api.v1.K8SService.GetAllNamespaceLabels.
+func (c *k8SServiceClient) GetAllNamespaceLabels(ctx context.Context, req *connect.Request[v1.GetAllNamespaceLabelsRequest]) (*connect.Response[v1.GetAllNamespaceLabelsResponse], error) {
+	return c.getAllNamespaceLabels.CallUnary(ctx, req)
 }
 
 // GetAllNodeGroupNames calls api.v1.K8SService.GetAllNodeGroupNames.
@@ -1041,6 +1057,8 @@ type K8SServiceHandler interface {
 	GetAllWorkloadNames(context.Context, *connect.Request[v1.GetAllWorkloadNamesRequest]) (*connect.Response[v1.GetAllWorkloadNamesResponse], error)
 	// GetAllWorkloadLabels returns all workload labels for a team ID; if cluster list is empty, returns all.
 	GetAllWorkloadLabels(context.Context, *connect.Request[v1.GetAllWorkloadLabelsRequest]) (*connect.Response[v1.GetAllWorkloadLabelsResponse], error)
+	// GetAllNamespaceLabels returns the labels of live namespaces for a team ID, as key=value; if cluster list is empty, returns all.
+	GetAllNamespaceLabels(context.Context, *connect.Request[v1.GetAllNamespaceLabelsRequest]) (*connect.Response[v1.GetAllNamespaceLabelsResponse], error)
 	// GetAllNodeGroupNames retrieves list of node group names by cluster
 	GetAllNodeGroupNames(context.Context, *connect.Request[v1.GetAllNodeGroupNamesRequest]) (*connect.Response[v1.GetAllNodeGroupNamesResponse], error)
 	MetadataForWorkloads(context.Context, *connect.Request[v1.MetadataForWorkloadsRequest]) (*connect.Response[v1.MetadataForWorkloadsResponse], error)
@@ -1215,6 +1233,11 @@ func NewK8SServiceHandler(svc K8SServiceHandler, opts ...connect.HandlerOption) 
 	k8SServiceGetAllWorkloadLabelsHandler := connect.NewUnaryHandler(
 		K8SServiceGetAllWorkloadLabelsProcedure,
 		svc.GetAllWorkloadLabels,
+		opts...,
+	)
+	k8SServiceGetAllNamespaceLabelsHandler := connect.NewUnaryHandler(
+		K8SServiceGetAllNamespaceLabelsProcedure,
+		svc.GetAllNamespaceLabels,
 		opts...,
 	)
 	k8SServiceGetAllNodeGroupNamesHandler := connect.NewUnaryHandler(
@@ -1474,6 +1497,8 @@ func NewK8SServiceHandler(svc K8SServiceHandler, opts ...connect.HandlerOption) 
 			k8SServiceGetAllWorkloadNamesHandler.ServeHTTP(w, r)
 		case K8SServiceGetAllWorkloadLabelsProcedure:
 			k8SServiceGetAllWorkloadLabelsHandler.ServeHTTP(w, r)
+		case K8SServiceGetAllNamespaceLabelsProcedure:
+			k8SServiceGetAllNamespaceLabelsHandler.ServeHTTP(w, r)
 		case K8SServiceGetAllNodeGroupNamesProcedure:
 			k8SServiceGetAllNodeGroupNamesHandler.ServeHTTP(w, r)
 		case K8SServiceMetadataForWorkloadsProcedure:
@@ -1615,6 +1640,10 @@ func (UnimplementedK8SServiceHandler) GetAllWorkloadNames(context.Context, *conn
 
 func (UnimplementedK8SServiceHandler) GetAllWorkloadLabels(context.Context, *connect.Request[v1.GetAllWorkloadLabelsRequest]) (*connect.Response[v1.GetAllWorkloadLabelsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v1.K8SService.GetAllWorkloadLabels is not implemented"))
+}
+
+func (UnimplementedK8SServiceHandler) GetAllNamespaceLabels(context.Context, *connect.Request[v1.GetAllNamespaceLabelsRequest]) (*connect.Response[v1.GetAllNamespaceLabelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v1.K8SService.GetAllNamespaceLabels is not implemented"))
 }
 
 func (UnimplementedK8SServiceHandler) GetAllNodeGroupNames(context.Context, *connect.Request[v1.GetAllNodeGroupNamesRequest]) (*connect.Response[v1.GetAllNodeGroupNamesResponse], error) {

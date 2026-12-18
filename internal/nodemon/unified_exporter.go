@@ -16,8 +16,11 @@ type UnifiedExporter struct {
 	cadvisorScraper *CAdvisorScraper
 	gpuExporter     MetricsQuerier // cached GPU snapshot reader, may be nil
 	cgroupReader    *CgroupReader  // direct /sys/fs/cgroup reader, may be nil
-	nodeName        string
-	log             logr.Logger
+	// podIndex resolves a kubelet pod UID to the pod's identity in the watched
+	// cluster (see resolvePodRef). May be nil: pods then keep kubelet's identity.
+	podIndex *PodContainerIndex
+	nodeName string
+	log      logr.Logger
 
 	nodeNetRates *RateCalculator // for computing node network byte rates from cumulative counters
 
@@ -34,6 +37,7 @@ func NewUnifiedExporter(
 	cadvisorScraper *CAdvisorScraper,
 	gpuExporter MetricsQuerier,
 	cgroupReader *CgroupReader,
+	podIndex *PodContainerIndex,
 	nodeName string,
 	log logr.Logger,
 ) *UnifiedExporter {
@@ -42,6 +46,7 @@ func NewUnifiedExporter(
 		cadvisorScraper: cadvisorScraper,
 		gpuExporter:     gpuExporter,
 		cgroupReader:    cgroupReader,
+		podIndex:        podIndex,
 		nodeName:        nodeName,
 		log:             log.WithName("unified-exporter"),
 		nodeNetRates:    NewRateCalculator(),
@@ -173,16 +178,30 @@ func (u *UnifiedExporter) buildContainerAndPVCMetrics(
 
 	for _, pod := range stats.Pods {
 		rxBytes, txBytes := aggregatePodNetwork(pod)
+		identity := u.resolvePodRef(pod)
 
 		for _, container := range pod.Containers {
-			resp := u.buildSingleContainerMetric(pod, container, cadvisorIndex, gpuIndex, cgroupIndex, rxBytes, txBytes, now)
+			resp := u.buildSingleContainerMetric(pod, identity, container, cadvisorIndex, gpuIndex, cgroupIndex, rxBytes, txBytes, now)
 			containerResults = append(containerResults, resp)
 		}
 
-		pvcResults = append(pvcResults, extractPVCMetrics(pod)...)
+		pvcResults = append(pvcResults, extractPVCMetrics(pod, identity)...)
 	}
 
 	return containerResults, pvcResults
+}
+
+// resolvePodRef returns the identity a kubelet pod is reported under: the pod in
+// the watched cluster whose UID (own, or Liqo remote-copy alias) matches the
+// kubelet's podRef UID. On an edge machine behind a Liqo virtual node the kubelet
+// reports the remote copy, which can live in a differently named namespace; this
+// maps it back to the pod the rest of the platform knows. Pods the index does not
+// know (no index, not yet synced, or not on this node) keep kubelet's identity.
+func (u *UnifiedExporter) resolvePodRef(pod PodStats) podInfo {
+	if info, ok := u.podIndex.LookupPod(pod.PodRef.UID); ok {
+		return info
+	}
+	return podInfo{Pod: pod.PodRef.Name, Namespace: pod.PodRef.Namespace}
 }
 
 // aggregatePodNetwork sums rx/tx bytes across all interfaces for a pod.
@@ -199,9 +218,13 @@ func aggregatePodNetwork(pod PodStats) (rxBytes, txBytes uint64) {
 }
 
 // buildSingleContainerMetric creates a ContainerMetricsResponse for one container,
-// merging stats/summary, cAdvisor, and GPU data.
+// merging stats/summary, cAdvisor, and GPU data. identity is the pod's resolved
+// identity (see resolvePodRef); cAdvisor and GPU rows come from the same machine
+// as the kubelet and are joined on kubelet's own podRef, while cgroup rows are
+// keyed by the informer's identity and joined on the resolved one.
 func (u *UnifiedExporter) buildSingleContainerMetric(
 	pod PodStats,
+	identity podInfo,
 	container ContainerStats,
 	cadvisorIndex map[string]*CAdvisorContainerMetrics,
 	gpuIndex map[string]*GPUMetric,
@@ -211,8 +234,8 @@ func (u *UnifiedExporter) buildSingleContainerMetric(
 ) ContainerMetricsResponse {
 	resp := ContainerMetricsResponse{
 		NodeName:       u.nodeName,
-		Namespace:      pod.PodRef.Namespace,
-		Pod:            pod.PodRef.Name,
+		Namespace:      identity.Namespace,
+		Pod:            identity.Pod,
 		Container:      container.Name,
 		Timestamp:      now,
 		NetworkRxBytes: rxBytes,
@@ -250,8 +273,10 @@ func (u *UnifiedExporter) buildSingleContainerMetric(
 		resp.MemorySwapBytes = cm.MemorySwapBytes
 	}
 
-	// Merge direct cgroup counters (same "namespace/pod/container" key as cAdvisor).
-	if cg, ok := cgroupIndex[cadKey]; ok {
+	// Merge direct cgroup counters, keyed "namespace/pod/container" by the pod
+	// informer's identity (the same as cAdvisor's except on a Liqo edge machine).
+	cgroupKey := identity.Namespace + "/" + identity.Pod + "/" + container.Name
+	if cg, ok := cgroupIndex[cgroupKey]; ok {
 		resp.CfsPeriods = cg.CfsPeriods
 		resp.CfsThrottledPeriods = cg.CfsThrottledPeriods
 		resp.CfsThrottledUsec = cg.CfsThrottledUsec
@@ -275,15 +300,15 @@ func (u *UnifiedExporter) buildSingleContainerMetric(
 }
 
 // extractPVCMetrics converts volume stats from a pod into PVC response types.
-func extractPVCMetrics(pod PodStats) []PVCMetricsResponse {
+func extractPVCMetrics(pod PodStats, identity podInfo) []PVCMetricsResponse {
 	results := make([]PVCMetricsResponse, 0, len(pod.VolumeStats))
 	for _, vol := range pod.VolumeStats {
 		if vol.PVCRef == nil {
 			continue
 		}
 		pvc := PVCMetricsResponse{
-			Namespace: pod.PodRef.Namespace,
-			Pod:       pod.PodRef.Name,
+			Namespace: identity.Namespace,
+			Pod:       identity.Pod,
 			PVCName:   vol.PVCRef.Name,
 		}
 		if vol.UsedBytes != nil {
