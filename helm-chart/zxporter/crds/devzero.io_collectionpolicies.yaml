@@ -796,6 +796,12 @@ spec:
                       - namespace
                       type: object
                     type: array
+                  excludedRuntimeClasses:
+                    description: RuntimeClass Exclusions (cluster-scoped, so names
+                      only)
+                    items:
+                      type: string
+                    type: array
                   excludedScaledJobs:
                     items:
                       description: ExcludedScaledJob identifies a KEDA scaled job
@@ -968,9 +974,22 @@ spec:
                     items:
                       type: string
                     type: array
-                  excludedRuntimeClasses:
+                  excludedWorkerDeployments:
+                    description: Cursor WorkerDeployment (workers.cursor.com) Exclusions
                     items:
-                      type: string
+                      description: ExcludedWorkerDeployment identifies a Cursor WorkerDeployment
+                        to exclude from collection
+                      properties:
+                        name:
+                          description: Name is the WorkerDeployment's name
+                          type: string
+                        namespace:
+                          description: Namespace is the WorkerDeployment's namespace
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      type: object
                     type: array
                 type: object
               policies:

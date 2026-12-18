@@ -121,20 +121,21 @@ func main() {
 	cadvisorScraper := nodemon.NewCAdvisorScraper(apiProxyBase, k8sHTTPClient, logger)
 
 	// Shared node-scoped pod/container index. Started once and reused by the cgroup
-	// reader (identity join via the k8s API — no hostPID needed) and the /proc-walking
-	// runtime collectors (which DO require hostPID). expectHostPID drives the /proc
+	// reader (identity join via the k8s API — no hostPID needed), the /proc-walking
+	// runtime collectors (which DO require hostPID) and the unified exporter, which
+	// maps kubelet pod UIDs, including Liqo remote-copy UIDs on edge machines, back to
+	// the pods in this cluster. The exporter always runs, so the index is started
+	// whatever the optional collector toggles say. expectHostPID drives the /proc
 	// visibility warning, so it's on only when the runtime collectors are enabled.
 	cgroupMetricsEnabled := envBool("CGROUP_METRICS_ENABLED", true)
 	runtimeMetricsEnabled := os.Getenv("RUNTIME_METRICS_ENABLED") == "true"
 
-	var podContainerIndex *nodemon.PodContainerIndex
-	if cgroupMetricsEnabled || runtimeMetricsEnabled {
-		podContainerIndex = nodemon.NewPodContainerIndex(cfg.NodeName, k8sClient, runtimeMetricsEnabled, logger)
-		if err := podContainerIndex.Start(); err != nil {
-			logger.Error(err,
-				"Failed to start pod container index — cgroup and runtime metrics unavailable, nodemon will continue")
-			podContainerIndex = nil
-		}
+	podContainerIndex := nodemon.NewPodContainerIndex(cfg.NodeName, k8sClient, runtimeMetricsEnabled, logger)
+	if err := podContainerIndex.Start(); err != nil {
+		logger.Error(err,
+			"Failed to start pod container index — pod identity resolution, cgroup and "+
+				"runtime metrics unavailable, nodemon will continue")
+		podContainerIndex = nil
 	}
 
 	// Direct /sys/fs/cgroup reader (Plane 0 runtime-aware signals: CFS throttle,
@@ -154,7 +155,7 @@ func main() {
 	// Create unified exporter that combines all data sources. It reads GPU data
 	// from the shared cache (cachedGPU), not by scraping DCGM itself.
 	unifiedExporter := nodemon.NewUnifiedExporter(
-		statsPoller, cadvisorScraper, cachedGPU, cgroupReader, cfg.NodeName, logger,
+		statsPoller, cadvisorScraper, cachedGPU, cgroupReader, podContainerIndex, cfg.NodeName, logger,
 	)
 
 	// Start the GPU snapshot refresher and the unified collection loop.

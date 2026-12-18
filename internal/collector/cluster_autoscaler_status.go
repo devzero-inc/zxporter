@@ -47,6 +47,16 @@ const (
 	// in the breakdown, which is what keeps a node group from masquerading as a node an
 	// operator can go click on. See models.DisruptionBlockOwnerKindNodeGroup.
 	casBlockOwnerKindNodeGroup = "NodeGroup"
+
+	// nodeGroupAutoscaledReason is the event reason for a synthesized "Cluster Autoscaler
+	// manages this node group" observation: one per node group listed in the status
+	// document, re-sent every casDefaultReEmitInterval while it stays listed. dakr reads
+	// the recent ones to tell which node groups the autoscaler scales right now. On AKS
+	// that is the only in-cluster record of a pool's autoscaling setting: the autoscaler
+	// runs in Azure's control plane, so there is no Deployment to find, and it emits no
+	// events until it scales. Like scaleDownBlockedReason, a reason CAS never emits
+	// itself. See models.EventReasonNodeGroupAutoscaled.
+	nodeGroupAutoscaledReason = "NodeGroupAutoscaled"
 )
 
 // Status values from the ConfigMap that this collector reads. Verified against
@@ -143,8 +153,23 @@ type casHealth struct {
 }
 
 type casNodeGroup struct {
-	Name      string       `json:"name"`
-	ScaleDown casScaleDown `json:"scaleDown"`
+	Name      string             `json:"name"`
+	Health    casNodeGroupHealth `json:"health"`
+	ScaleDown casScaleDown       `json:"scaleDown"`
+}
+
+type casNodeGroupHealth struct {
+	MinSize int `json:"minSize"`
+	MaxSize int `json:"maxSize"`
+}
+
+// casManagedNodeGroup is one node group the status document lists, which is one node
+// group Cluster Autoscaler scales. Sizes are zero when the document did not carry them
+// (the pre-1.30 text format, read by the legacy scanner).
+type casManagedNodeGroup struct {
+	Name    string
+	MinSize int
+	MaxSize int
 }
 
 type casScaleDown struct {
@@ -158,6 +183,9 @@ type casScaleDown struct {
 type casParseResult struct {
 	// Observations are the blocks to report, already classified.
 	Observations []casBlockObservation
+	// NodeGroups are the node groups the document lists, which are the ones Cluster
+	// Autoscaler scales. Empty when the document could not be read.
+	NodeGroups []casManagedNodeGroup
 	// ObservedAt is the instant the document itself was written, when it said so, and the
 	// collector's clock otherwise. It becomes the event's lastTimestamp, which is what
 	// dakr's "blocked now" freshness check reads — so a Cluster Autoscaler that has
@@ -211,6 +239,7 @@ func parseClusterAutoscalerStatus(raw string, now time.Time) casParseResult {
 	if ok {
 		return casParseResult{
 			Observations: casObservationsFromStatus(status, raw, now),
+			NodeGroups:   casManagedNodeGroupsFromStatus(status),
 			ObservedAt:   casObservedAt(status, now),
 		}
 	}
@@ -218,6 +247,7 @@ func parseClusterAutoscalerStatus(raw string, now time.Time) casParseResult {
 	if groups, ok := parseCASStatusLegacy(raw); ok {
 		return casParseResult{
 			Observations: casObservationsFromLegacy(groups),
+			NodeGroups:   casManagedNodeGroupsFromLegacy(groups),
 			ObservedAt:   now,
 			Legacy:       true,
 		}
@@ -249,6 +279,34 @@ func parseCASStatusYAML(raw string) (casStatus, bool) {
 		return casStatus{}, false
 	}
 	return status, true
+}
+
+// casManagedNodeGroupsFromStatus lists the named node groups of a 1.30+ document.
+func casManagedNodeGroupsFromStatus(status casStatus) []casManagedNodeGroup {
+	groups := make([]casManagedNodeGroup, 0, len(status.NodeGroups))
+	for _, group := range status.NodeGroups {
+		if group.Name == "" {
+			continue
+		}
+		groups = append(groups, casManagedNodeGroup{
+			Name:    group.Name,
+			MinSize: group.Health.MinSize,
+			MaxSize: group.Health.MaxSize,
+		})
+	}
+	return groups
+}
+
+// casManagedNodeGroupsFromLegacy lists the named node groups of a pre-1.30 document.
+func casManagedNodeGroupsFromLegacy(legacy []casLegacyNodeGroup) []casManagedNodeGroup {
+	groups := make([]casManagedNodeGroup, 0, len(legacy))
+	for _, group := range legacy {
+		if group.name == "" {
+			continue
+		}
+		groups = append(groups, casManagedNodeGroup{Name: group.name})
+	}
+	return groups
 }
 
 // casObservedAt returns when Cluster Autoscaler wrote the document, falling back to the
@@ -728,4 +786,44 @@ func casBlockEvent(obs casBlockObservation, streakStart time.Time, observedAt ti
 		// a PDB, so this path has nothing to put here.
 		BlockingPDBName: nil,
 	}
+}
+
+// casNodeGroupAutoscaledEvent renders "Cluster Autoscaler manages this node group" as the
+// enrichedEvent that goes on the wire. The UID is fixed per node group, and count rises
+// with each re-send, so dakr folds the re-sends of one group into one entry.
+// lastTimestamp is when the document was written: a status document Cluster Autoscaler
+// has stopped updating ages out of dakr's recent window instead of keeping the group
+// listed.
+func casNodeGroupAutoscaledEvent(group casManagedNodeGroup, observedAt time.Time, count int32) *enrichedEvent {
+	uid := casBlockUID(casBlockOwnerKindNodeGroup, group.Name, nodeGroupAutoscaledReason, time.Time{})
+
+	message := fmt.Sprintf("Cluster Autoscaler manages node group %s", group.Name)
+	if group.MaxSize > 0 {
+		message = fmt.Sprintf("%s (min %d, max %d)", message, group.MinSize, group.MaxSize)
+	}
+
+	event := &corev1.Event{
+		TypeMeta: metav1.TypeMeta{Kind: "Event", APIVersion: "v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              fmt.Sprintf("%s.%s", group.Name, uid[:8]),
+			Namespace:         "",
+			UID:               types.UID(uid),
+			CreationTimestamp: metav1.NewTime(observedAt),
+		},
+		InvolvedObject: corev1.ObjectReference{
+			Kind: casBlockOwnerKindNodeGroup,
+			Name: group.Name,
+		},
+		Reason:              nodeGroupAutoscaledReason,
+		Message:             message,
+		Type:                corev1.EventTypeNormal,
+		Source:              corev1.EventSource{Component: clusterAutoscalerReportingController},
+		ReportingController: clusterAutoscalerReportingController,
+		ReportingInstance:   "zxporter",
+		FirstTimestamp:      metav1.NewTime(observedAt),
+		LastTimestamp:       metav1.NewTime(observedAt),
+		Count:               count,
+	}
+
+	return &enrichedEvent{Event: event}
 }
