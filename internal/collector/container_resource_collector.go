@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -1390,6 +1391,14 @@ func deriveMemoryCacheSplit(workingSet, usage, cache uint64) (active, inactive i
 	return active, inactive
 }
 
+func isCursorWorkerDeployment(ref *metav1.OwnerReference) bool {
+	if ref.Kind != workerDeploymentKind {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == workerDeploymentGVR.Group
+}
+
 func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, string) {
 	controllerRef := metav1.GetControllerOf(pod)
 	if controllerRef == nil {
@@ -1408,6 +1417,12 @@ func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, s
 	// 1. Direct Owner Match (e.g. StatefulSet, DaemonSet, Job, CronJob)
 	if preferredKinds[controllerRef.Kind] {
 		return controllerRef.Kind, controllerRef.Name
+	}
+
+	// Cursor worker pools create pods directly. Temporal also has a
+	// WorkerDeployment kind, so match the group too.
+	if isCursorWorkerDeployment(controllerRef) {
+		return workerDeploymentKind, controllerRef.Name
 	}
 
 	// 2. ReplicaSet Owner (Deployment or Rollout)

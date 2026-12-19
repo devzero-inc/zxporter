@@ -408,3 +408,11 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - workers.cursor.com
+  resources:
+  - workerdeployments
+  verbs:
+  - get
+  - list
+  - watch

@@ -153,6 +153,7 @@ type PolicyConfig struct {
 	ExcludedSparkApplications          []collector.ExcludedSparkApplication
 	ExcludedScheduledSparkApplications []collector.ExcludedScheduledSparkApplication
 	ExcludedCNPGClusters               []collector.ExcludedCNPGCluster
+	ExcludedWorkerDeployments          []collector.ExcludedWorkerDeployment
 	ExcludedArgoCDApplications         []collector.ExcludedArgoCDApplication
 	ExcludedArgoCDApplicationSets      []collector.ExcludedArgoCDApplicationSet
 	ExcludedFlaggerCanaries            []collector.ExcludedFlaggerCanary
@@ -339,6 +340,7 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups=kubeflow.org,resources=notebooks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch.volcano.sh,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,resources=clusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workers.cursor.com,resources=workerdeployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications;scheduledsparkapplications,verbs=get;list;watch
 
 // WorkloadRecommendation CRD for syncing in-cluster recommendations back to control plane
@@ -1025,6 +1027,14 @@ func (r *CollectionPolicyReconciler) createNewConfig(
 		})
 	}
 
+	// Cursor WorkerDeployments
+	for _, wd := range envSpec.Exclusions.ExcludedWorkerDeployments {
+		newConfig.ExcludedWorkerDeployments = append(newConfig.ExcludedWorkerDeployments, collector.ExcludedWorkerDeployment{
+			Namespace: wd.Namespace,
+			Name:      wd.Name,
+		})
+	}
+
 	// Argo CD Applications
 	for _, app := range envSpec.Exclusions.ExcludedArgoCDApplications {
 		newConfig.ExcludedArgoCDApplications = append(
@@ -1331,6 +1341,10 @@ func (r *CollectionPolicyReconciler) identifyAffectedCollectors(
 
 	if !reflect.DeepEqual(oldConfig.ExcludedCNPGClusters, newConfig.ExcludedCNPGClusters) {
 		affectedCollectors["cnpg_cluster"] = true
+	}
+
+	if !reflect.DeepEqual(oldConfig.ExcludedWorkerDeployments, newConfig.ExcludedWorkerDeployments) {
+		affectedCollectors[collector.WorkerDeployment.String()] = true
 	}
 
 	if !reflect.DeepEqual(
@@ -2183,6 +2197,16 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				newConfig.ExcludedCNPGClusters,
 				collector.DefaultMaxBatchSize,
 				newConfig.UpdateInterval,
+				logger,
+				r.TelemetryLogger,
+			)
+		case collector.WorkerDeployment.String():
+			replacedCollector = collector.NewWorkerDeploymentCollector(
+				r.DynamicClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedWorkerDeployments,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
 				logger,
 				r.TelemetryLogger,
 			)
@@ -3888,6 +3912,30 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 			name: collector.CNPGCluster,
 		},
 		{
+			// factory is set: the Cursor worker-pool CRD can be installed after zxporter.
+			collector: collector.NewWorkerDeploymentCollector(
+				r.DynamicClient,
+				config.TargetNamespaces,
+				config.ExcludedWorkerDeployments,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.WorkerDeployment,
+			factory: func() collector.ResourceCollector {
+				return collector.NewWorkerDeploymentCollector(
+					r.DynamicClient,
+					config.TargetNamespaces,
+					config.ExcludedWorkerDeployments,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		{
 			// factory is set: Argo CD is frequently installed after zxporter, so
 			// the CRD can be absent at startup and appear later.
 			collector: collector.NewArgoCDApplicationCollector(
@@ -4938,6 +4986,16 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 					newConfig.ExcludedCNPGClusters,
 					collector.DefaultMaxBatchSize,
 					newConfig.UpdateInterval,
+					logger,
+					r.TelemetryLogger,
+				)
+			case collector.WorkerDeployment.String():
+				replacedCollector = collector.NewWorkerDeploymentCollector(
+					r.DynamicClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedWorkerDeployments,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
 					logger,
 					r.TelemetryLogger,
 				)

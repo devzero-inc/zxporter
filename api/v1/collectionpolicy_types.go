@@ -110,6 +110,9 @@ type Exclusions struct {
 	// CloudNativePG Exclusions
 	ExcludedCNPGClusters []ExcludedCNPGCluster `json:"excludedCNPGClusters,omitempty"`
 
+	// Cursor WorkerDeployment (workers.cursor.com) Exclusions
+	ExcludedWorkerDeployments []ExcludedWorkerDeployment `json:"excludedWorkerDeployments,omitempty"`
+
 	// Argo CD Exclusions
 	ExcludedArgoCDApplications    []ExcludedArgoCDApplication    `json:"excludedArgoCDApplications,omitempty"`
 	ExcludedArgoCDApplicationSets []ExcludedArgoCDApplicationSet `json:"excludedArgoCDApplicationSets,omitempty"`
@@ -465,6 +468,15 @@ type ExcludedCNPGCluster struct {
 	Namespace string `json:"namespace"`
 
 	// Name is the CNPG cluster's name
+	Name string `json:"name"`
+}
+
+// ExcludedWorkerDeployment identifies a Cursor WorkerDeployment to exclude from collection
+type ExcludedWorkerDeployment struct {
+	// Namespace is the WorkerDeployment's namespace
+	Namespace string `json:"namespace"`
+
+	// Name is the WorkerDeployment's name
 	Name string `json:"name"`
 }
 
