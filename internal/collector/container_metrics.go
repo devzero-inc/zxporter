@@ -131,15 +131,12 @@ func BuildOOMSnapshot(pod *corev1.Pod, cs corev1.ContainerStatus) *ContainerMetr
 	requestBytes, limitBytes := getContainerResources(pod, cs.Name)
 
 	var cpuRequestMillis, cpuLimitMillis int64
-	for _, c := range pod.Spec.Containers {
-		if c.Name == cs.Name {
-			if req := c.Resources.Requests.Cpu(); req != nil {
-				cpuRequestMillis = req.MilliValue()
-			}
-			if lim := c.Resources.Limits.Cpu(); lim != nil {
-				cpuLimitMillis = lim.MilliValue()
-			}
-			break
+	if c := findContainerSpec(pod, cs.Name); c != nil {
+		if req := c.Resources.Requests.Cpu(); req != nil {
+			cpuRequestMillis = req.MilliValue()
+		}
+		if lim := c.Resources.Limits.Cpu(); lim != nil {
+			cpuLimitMillis = lim.MilliValue()
 		}
 	}
 

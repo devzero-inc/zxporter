@@ -141,3 +141,46 @@ spec:
       containers:
         - name: app
           image: timberio/vector:0.49.0-alpine
+---
+# C: redis-server is a C binary with an app-named comm. The Alpine build keeps
+# its GCC .comment stamp, so the version resolves ("gcc 14.x"). Exercises the
+# last probe stage (native ELF, no C++ runtime linked or embedded).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: c-app
+  namespace: runtime-spike
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: c-app}
+  template:
+    metadata:
+      labels: {app: c-app}
+    spec:
+      containers:
+        - name: app
+          image: redis:7.4-alpine
+          command: ["redis-server"]
+---
+# C++: envoy links its C++ runtime statically (no libstdc++ in DT_NEEDED), so
+# this exercises the .rodata std::exception typeinfo marker rather than the
+# DT_NEEDED check. Version is envoy's clang .comment stamp. The command skips
+# the image's entrypoint script so envoy is the container's only process.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpp-app
+  namespace: runtime-spike
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cpp-app}
+  template:
+    metadata:
+      labels: {app: cpp-app}
+    spec:
+      containers:
+        - name: app
+          image: envoyproxy/envoy:v1.32-latest
+          command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]

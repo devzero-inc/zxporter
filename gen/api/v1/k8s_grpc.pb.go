@@ -29,6 +29,7 @@ const (
 	K8SService_ListNamespacesByCluster_FullMethodName          = "/api.v1.K8SService/ListNamespacesByCluster"
 	K8SService_GetAllWorkloadNames_FullMethodName              = "/api.v1.K8SService/GetAllWorkloadNames"
 	K8SService_GetAllWorkloadLabels_FullMethodName             = "/api.v1.K8SService/GetAllWorkloadLabels"
+	K8SService_GetAllNamespaceLabels_FullMethodName            = "/api.v1.K8SService/GetAllNamespaceLabels"
 	K8SService_GetAllNodeGroupNames_FullMethodName             = "/api.v1.K8SService/GetAllNodeGroupNames"
 	K8SService_MetadataForWorkloads_FullMethodName             = "/api.v1.K8SService/MetadataForWorkloads"
 	K8SService_GetNodeGroups_FullMethodName                    = "/api.v1.K8SService/GetNodeGroups"
@@ -104,6 +105,8 @@ type K8SServiceClient interface {
 	GetAllWorkloadNames(ctx context.Context, in *GetAllWorkloadNamesRequest, opts ...grpc.CallOption) (*GetAllWorkloadNamesResponse, error)
 	// GetAllWorkloadLabels returns all workload labels for a team ID; if cluster list is empty, returns all.
 	GetAllWorkloadLabels(ctx context.Context, in *GetAllWorkloadLabelsRequest, opts ...grpc.CallOption) (*GetAllWorkloadLabelsResponse, error)
+	// GetAllNamespaceLabels returns the labels of live namespaces for a team ID, as key=value; if cluster list is empty, returns all.
+	GetAllNamespaceLabels(ctx context.Context, in *GetAllNamespaceLabelsRequest, opts ...grpc.CallOption) (*GetAllNamespaceLabelsResponse, error)
 	// GetAllNodeGroupNames retrieves list of node group names by cluster
 	GetAllNodeGroupNames(ctx context.Context, in *GetAllNodeGroupNamesRequest, opts ...grpc.CallOption) (*GetAllNodeGroupNamesResponse, error)
 	MetadataForWorkloads(ctx context.Context, in *MetadataForWorkloadsRequest, opts ...grpc.CallOption) (*MetadataForWorkloadsResponse, error)
@@ -315,6 +318,15 @@ func (c *k8SServiceClient) GetAllWorkloadNames(ctx context.Context, in *GetAllWo
 func (c *k8SServiceClient) GetAllWorkloadLabels(ctx context.Context, in *GetAllWorkloadLabelsRequest, opts ...grpc.CallOption) (*GetAllWorkloadLabelsResponse, error) {
 	out := new(GetAllWorkloadLabelsResponse)
 	err := c.cc.Invoke(ctx, K8SService_GetAllWorkloadLabels_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *k8SServiceClient) GetAllNamespaceLabels(ctx context.Context, in *GetAllNamespaceLabelsRequest, opts ...grpc.CallOption) (*GetAllNamespaceLabelsResponse, error) {
+	out := new(GetAllNamespaceLabelsResponse)
+	err := c.cc.Invoke(ctx, K8SService_GetAllNamespaceLabels_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -772,6 +784,8 @@ type K8SServiceServer interface {
 	GetAllWorkloadNames(context.Context, *GetAllWorkloadNamesRequest) (*GetAllWorkloadNamesResponse, error)
 	// GetAllWorkloadLabels returns all workload labels for a team ID; if cluster list is empty, returns all.
 	GetAllWorkloadLabels(context.Context, *GetAllWorkloadLabelsRequest) (*GetAllWorkloadLabelsResponse, error)
+	// GetAllNamespaceLabels returns the labels of live namespaces for a team ID, as key=value; if cluster list is empty, returns all.
+	GetAllNamespaceLabels(context.Context, *GetAllNamespaceLabelsRequest) (*GetAllNamespaceLabelsResponse, error)
 	// GetAllNodeGroupNames retrieves list of node group names by cluster
 	GetAllNodeGroupNames(context.Context, *GetAllNodeGroupNamesRequest) (*GetAllNodeGroupNamesResponse, error)
 	MetadataForWorkloads(context.Context, *MetadataForWorkloadsRequest) (*MetadataForWorkloadsResponse, error)
@@ -924,6 +938,9 @@ func (UnimplementedK8SServiceServer) GetAllWorkloadNames(context.Context, *GetAl
 }
 func (UnimplementedK8SServiceServer) GetAllWorkloadLabels(context.Context, *GetAllWorkloadLabelsRequest) (*GetAllWorkloadLabelsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetAllWorkloadLabels not implemented")
+}
+func (UnimplementedK8SServiceServer) GetAllNamespaceLabels(context.Context, *GetAllNamespaceLabelsRequest) (*GetAllNamespaceLabelsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetAllNamespaceLabels not implemented")
 }
 func (UnimplementedK8SServiceServer) GetAllNodeGroupNames(context.Context, *GetAllNodeGroupNamesRequest) (*GetAllNodeGroupNamesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetAllNodeGroupNames not implemented")
@@ -1255,6 +1272,24 @@ func _K8SService_GetAllWorkloadLabels_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(K8SServiceServer).GetAllWorkloadLabels(ctx, req.(*GetAllWorkloadLabelsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _K8SService_GetAllNamespaceLabels_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetAllNamespaceLabelsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(K8SServiceServer).GetAllNamespaceLabels(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: K8SService_GetAllNamespaceLabels_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(K8SServiceServer).GetAllNamespaceLabels(ctx, req.(*GetAllNamespaceLabelsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2151,6 +2186,10 @@ var K8SService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetAllWorkloadLabels",
 			Handler:    _K8SService_GetAllWorkloadLabels_Handler,
+		},
+		{
+			MethodName: "GetAllNamespaceLabels",
+			Handler:    _K8SService_GetAllNamespaceLabels_Handler,
 		},
 		{
 			MethodName: "GetAllNodeGroupNames",

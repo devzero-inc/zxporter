@@ -210,6 +210,9 @@ const (
 	FlaggerAlertProvider
 	// RuntimeClass (node.k8s.io/v1) -- cluster-scoped CRI handler selector.
 	RuntimeClass
+	// WorkerDeployment is Cursor's worker pool (workers.cursor.com/v1). Its
+	// controller creates pods directly from spec.template.
+	WorkerDeployment
 )
 
 // String returns the string representation of the ResourceType
@@ -311,6 +314,7 @@ func (r ResourceType) String() string {
 		FlaggerMetricTemplate:              "flagger_metric_template",
 		FlaggerAlertProvider:               "flagger_alert_provider",
 		RuntimeClass:                       "runtime_class",
+		WorkerDeployment:                   "worker_deployment",
 	}
 
 	if name, ok := names[r]; ok {
@@ -416,6 +420,7 @@ var resourceProtoTypes = map[ResourceType]gen.ResourceType{
 	FlaggerMetricTemplate:              gen.ResourceType_RESOURCE_TYPE_FLAGGER_METRIC_TEMPLATE,
 	FlaggerAlertProvider:               gen.ResourceType_RESOURCE_TYPE_FLAGGER_ALERT_PROVIDER,
 	RuntimeClass:                       gen.ResourceType_RESOURCE_TYPE_RUNTIME_CLASS,
+	WorkerDeployment:                   gen.ResourceType_RESOURCE_TYPE_WORKER_DEPLOYMENT,
 }
 
 // ProtoType returns the protobuf wire enum for the ResourceType.

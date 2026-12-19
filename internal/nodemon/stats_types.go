@@ -13,6 +13,7 @@ type PodStats struct {
 	PodRef struct {
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
+		UID       string `json:"uid"`
 	} `json:"podRef"`
 	Containers  []ContainerStats `json:"containers"`
 	Network     NetworkStats     `json:"network"`
