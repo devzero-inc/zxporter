@@ -1,7 +1,9 @@
 package collector
 
 import (
+	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -69,5 +71,32 @@ func newInformerFactory(client kubernetes.Interface, namespaces []string) inform
 		opts = append(opts, informers.WithNamespace(namespaces[0]))
 	}
 	// Resync period 0: rely on watch events, no periodic full resync.
+	return informers.NewSharedInformerFactoryWithOptions(client, 0, opts...)
+}
+
+// jobOwnerOnlyTransform keeps only what resolving a pod's CronJob reads from a
+// Job: its name, namespace and owner references. A Job carries its whole pod
+// template, and a cluster can hold thousands of them.
+func jobOwnerOnlyTransform(obj interface{}) (interface{}, error) {
+	job, ok := obj.(*batchv1.Job)
+	if !ok {
+		return obj, nil
+	}
+	return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name:            job.Name,
+		Namespace:       job.Namespace,
+		UID:             job.UID,
+		ResourceVersion: job.ResourceVersion,
+		OwnerReferences: job.OwnerReferences,
+	}}, nil
+}
+
+// newJobOwnerInformerFactory builds an informer factory whose Jobs carry only
+// their owner references (see jobOwnerOnlyTransform).
+func newJobOwnerInformerFactory(client kubernetes.Interface, namespaces []string) informers.SharedInformerFactory {
+	opts := []informers.SharedInformerOption{informers.WithTransform(jobOwnerOnlyTransform)}
+	if len(namespaces) == 1 && namespaces[0] != "" {
+		opts = append(opts, informers.WithNamespace(namespaces[0]))
+	}
 	return informers.NewSharedInformerFactoryWithOptions(client, 0, opts...)
 }

@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
+	batchlisters "k8s.io/client-go/listers/batch/v1"
 	"k8s.io/client-go/tools/cache"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	metricsv1 "k8s.io/metrics/pkg/client/clientset/versioned"
@@ -112,6 +113,10 @@ type ContainerResourceCollector struct {
 	networkByteRates *nodemon.RateCalculator
 	rsLister         appslisters.ReplicaSetLister
 	rsInformer       cache.SharedIndexInformer
+	// jobLister resolves a Job-owned pod to its CronJob. Its cache holds only
+	// each Job's name and owner references (see jobOwnerOnlyTransform).
+	jobLister   batchlisters.JobLister
+	jobInformer cache.SharedIndexInformer
 
 	// loopWG tracks collectResourcesLoop's goroutine so Stop() can wait for
 	// an in-flight sweep to finish before closing batchChan. Closing stopCh
@@ -218,12 +223,19 @@ func (c *ContainerResourceCollector) Start(ctx context.Context) error {
 	c.rsInformer = c.informerFactory.Apps().V1().ReplicaSets().Informer()
 	c.rsLister = c.informerFactory.Apps().V1().ReplicaSets().Lister()
 
+	// Job informer for CronJob resolution, on its own factory so its
+	// owner-only transform applies to Jobs alone.
+	jobFactory := newJobOwnerInformerFactory(c.k8sClient, c.namespaces)
+	c.jobInformer = jobFactory.Batch().V1().Jobs().Informer()
+	c.jobLister = jobFactory.Batch().V1().Jobs().Lister()
+
 	// Start the informer factories
 	c.informerFactory.Start(c.stopCh)
+	jobFactory.Start(c.stopCh)
 
 	// Wait for cache sync
 	c.logger.Info("Waiting for informer caches to sync")
-	if !cache.WaitForCacheSync(c.stopCh, c.podInformer.HasSynced, c.rsInformer.HasSynced) {
+	if !cache.WaitForCacheSync(c.stopCh, c.podInformer.HasSynced, c.rsInformer.HasSynced, c.jobInformer.HasSynced) {
 		return fmt.Errorf("timed out waiting for pod cache to sync")
 	}
 	c.logger.Info("Informer caches synced successfully")
@@ -1399,6 +1411,13 @@ func isCursorWorkerDeployment(ref *metav1.OwnerReference) bool {
 	return err == nil && gv.Group == workerDeploymentGVR.Group
 }
 
+// isBatchGroup reports whether an owner reference names a kind of the core
+// batch API group (Job, CronJob) rather than a same-named kind elsewhere.
+func isBatchGroup(ref *metav1.OwnerReference) bool {
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == "batch"
+}
+
 func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, string) {
 	controllerRef := metav1.GetControllerOf(pod)
 	if controllerRef == nil {
@@ -1436,6 +1455,20 @@ func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, s
 		}
 		// Fallback to ReplicaSet if standalone
 		return "ReplicaSet", controllerRef.Name
+	}
+
+	// 3. Job owned by a CronJob: the CronJob is the workload a rule targets.
+	// A Job of its own stays unresolved, as before: its name is one run's.
+	// The Job is matched by UID as well as name, so neither a Job of another
+	// API group nor a later Job reusing the name claims this pod.
+	if controllerRef.Kind == kindJob && isBatchGroup(controllerRef) && c.jobLister != nil {
+		job, err := c.jobLister.Jobs(pod.Namespace).Get(controllerRef.Name)
+		if err == nil && job.UID == controllerRef.UID {
+			if jobController := metav1.GetControllerOf(job); jobController != nil &&
+				jobController.Kind == kindCronJob && isBatchGroup(jobController) {
+				return kindCronJob, jobController.Name
+			}
+		}
 	}
 
 	return "", ""
