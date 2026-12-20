@@ -15,6 +15,7 @@ import (
 	"github.com/devzero-inc/zxporter/internal/nodemon"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -629,6 +630,60 @@ func TestProcessContainerMetrics_MarksRuntimeCountersMissingByMetricsSource(t *t
 			require.NoError(t, json.Unmarshal(wire, &fields))
 			_, onTheWire := fields["runtimeCountersMissing"]
 			require.Equal(t, tt.wantFieldOnTheWire, onTheWire)
+		})
+	}
+}
+
+// A CronJob run's pod is owned by its Job; the rule, and the operator's
+// subscription, name the CronJob. Resolved through the owner-only Job cache the
+// collector runs, so a transform that dropped owner references fails here.
+func TestResolveWorkload_JobPod(t *testing.T) {
+	isController := true
+	cronOwned := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "heavy-cron-29001", Namespace: "ns", UID: "job-1",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "CronJob", Name: "heavy-cron", UID: "cj-uid", Controller: &isController,
+		}},
+	}}
+	standalone := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "migrate-7", Namespace: "ns", UID: "job-2"}}
+
+	client := k8sfake.NewSimpleClientset(cronOwned, standalone)
+	factory := newJobOwnerInformerFactory(client, nil)
+	jobs := factory.Batch().V1().Jobs()
+	informer := jobs.Informer()
+	stop := make(chan struct{})
+	defer close(stop)
+	factory.Start(stop)
+	require.True(t, cache.WaitForCacheSync(stop, informer.HasSynced))
+	c := &ContainerResourceCollector{jobLister: jobs.Lister()}
+
+	tests := []struct {
+		name       string
+		apiVersion string
+		job        string
+		uid        types.UID
+		wantKind   string
+		wantName   string
+	}{
+		{name: "Job owned by a CronJob resolves to the CronJob", job: "heavy-cron-29001", uid: "job-1", wantKind: "CronJob", wantName: "heavy-cron"},
+		{name: "Job with no owner stays unresolved", job: "migrate-7", uid: "job-2"},
+		{name: "Job not yet in the cache stays unresolved", job: "heavy-cron-29002", uid: "job-3"},
+		{name: "a later Job reusing the name does not claim the pod", job: "heavy-cron-29001", uid: "job-old"},
+		{name: "a same-named Job of another API group stays unresolved", apiVersion: "batch.volcano.sh/v1alpha1", job: "heavy-cron-29001", uid: "job-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiVersion := tt.apiVersion
+			if apiVersion == "" {
+				apiVersion = "batch/v1"
+			}
+			pod := testPod("ns", tt.job+"-abcde", "node-a", "worker")
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: apiVersion, Kind: "Job", Name: tt.job, UID: tt.uid, Controller: &isController,
+			}}
+			kind, name := c.resolveWorkload(pod)
+			require.Equal(t, tt.wantKind, kind)
+			require.Equal(t, tt.wantName, name)
 		})
 	}
 }
