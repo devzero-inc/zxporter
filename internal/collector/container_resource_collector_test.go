@@ -632,3 +632,30 @@ func TestProcessContainerMetrics_MarksRuntimeCountersMissingByMetricsSource(t *t
 		})
 	}
 }
+
+func TestResolveWorkload_DirectOwner(t *testing.T) {
+	tests := []struct {
+		name       string
+		apiVersion string
+		kind       string
+		wantKind   string
+		wantName   string
+	}{
+		{name: "cursor WorkerDeployment owns the pod", apiVersion: "workers.cursor.com/v1", kind: "WorkerDeployment", wantKind: "WorkerDeployment", wantName: "owner"},
+		{name: "temporal WorkerDeployment is not a pod owner", apiVersion: "temporal.io/v1alpha1", kind: "WorkerDeployment"},
+		{name: "StatefulSet", apiVersion: "apps/v1", kind: "StatefulSet", wantKind: "StatefulSet", wantName: "owner"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			isController := true
+			pod := testPod("ns", "pod-0", "node-a", "c")
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: tt.apiVersion, Kind: tt.kind, Name: "owner", UID: "owner-uid", Controller: &isController,
+			}}
+			c := &ContainerResourceCollector{}
+			kind, name := c.resolveWorkload(pod)
+			require.Equal(t, tt.wantKind, kind)
+			require.Equal(t, tt.wantName, name)
+		})
+	}
+}

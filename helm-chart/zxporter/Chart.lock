@@ -4,6 +4,6 @@ dependencies:
   version: 0.1.0
 - name: zxporter-nodemon
   repository: file://../zxporter-nodemon
-  version: 0.3.5
-digest: sha256:3a3bd66b24a101439bd9f18a742718d86d2e4dcfd5b0eb24c3cab30596bef290
-generated: "2026-12-13T01:59:43.987690343Z"
+  version: 0.3.6
+digest: sha256:fc9ae97e0057443500935732ef3172fde93fb098a5f35689e8f06df173504eae
+generated: "2026-12-18T18:50:22.445436577Z"

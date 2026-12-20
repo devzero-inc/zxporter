@@ -433,6 +433,7 @@ func newTestCASCollector(clock func() time.Time) (*ClusterAutoscalerStatusCollec
 		reEmitInterval: casDefaultReEmitInterval,
 		now:            clock,
 		streaks:        make(map[string]*casBlockStreak),
+		managed:        make(map[string]*casManagedGroupState),
 	}, batchChan
 }
 
@@ -446,7 +447,14 @@ func casStatusConfigMap(status string) *corev1.ConfigMap {
 	}
 }
 
+// drainCASEvents drains the channel and returns the block observations.
 func drainCASEvents(t *testing.T, batchChan chan CollectedResource) []*enrichedEvent {
+	t.Helper()
+	return drainCASEventsWithReason(t, batchChan, scaleDownBlockedReason)
+}
+
+// drainCASEventsWithReason drains the channel and returns the events with reason.
+func drainCASEventsWithReason(t *testing.T, batchChan chan CollectedResource, reason string) []*enrichedEvent {
 	t.Helper()
 
 	var events []*enrichedEvent
@@ -457,7 +465,9 @@ func drainCASEvents(t *testing.T, batchChan chan CollectedResource) []*enrichedE
 				"block observations ride the existing Event pipeline, not a resource type of their own")
 			event, ok := resource.Object.(*enrichedEvent)
 			require.True(t, ok, "expected *enrichedEvent, got %T", resource.Object)
-			events = append(events, event)
+			if event.Reason == reason {
+				events = append(events, event)
+			}
 		default:
 			return events
 		}
@@ -688,4 +698,78 @@ func TestCASCollector_StopDoesNotRaceConcurrentSweeps(t *testing.T) {
 	}
 	// Stop has already closed batchChan by this point — nothing further to drain, and
 	// drainCASEvents assumes an open channel (see TestCASCollector_StopIsSafeAfterStopped).
+}
+
+// TestCASCollector_ReportsEachManagedNodeGroup: every node group the status document
+// lists is reported as NodeGroupAutoscaled, with its sizes, once per re-emit interval,
+// and a group the document drops stops being reported. dakr reads these to tell which
+// node groups Cluster Autoscaler scales now; on AKS nothing else in the cluster says so.
+func TestCASCollector_ReportsEachManagedNodeGroup(t *testing.T) {
+	now := casFixtureNow
+	c, batchChan := newTestCASCollector(func() time.Time { return now })
+
+	c.sweep(casStatusConfigMap(casStatusYAMLFixture))
+	first := drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason)
+	require.Len(t, first, 2)
+	byName := map[string]*enrichedEvent{}
+	for _, event := range first {
+		byName[event.InvolvedObject.Name] = event
+	}
+	require.Contains(t, byName, "sample-node-group")
+	require.Contains(t, byName, "idle-node-group")
+	sample := byName["sample-node-group"]
+	assert.Equal(t, casBlockOwnerKindNodeGroup, sample.InvolvedObject.Kind)
+	assert.Equal(t, clusterAutoscalerReportingController, sample.ReportingController)
+	assert.Equal(t, "Cluster Autoscaler manages node group sample-node-group (min 2, max 12)", sample.Message)
+	assert.Equal(t, int32(1), sample.Count)
+	assert.True(t, sample.LastTimestamp.UTC().Equal(time.Date(2023, 11, 24, 4, 28, 19, 0, time.UTC)),
+		"lastTimestamp is the document's lastProbeTime, not the collector clock; got %s", sample.LastTimestamp.UTC())
+
+	now = now.Add(time.Minute)
+	c.sweep(casStatusConfigMap(casStatusYAMLFixture))
+	assert.Empty(t, drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason),
+		"an unchanged list is throttled to the re-emit interval")
+
+	now = now.Add(casDefaultReEmitInterval)
+	c.sweep(casStatusConfigMap(casStatusYAMLFixture))
+	second := drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason)
+	require.Len(t, second, 2)
+	for _, event := range second {
+		if event.InvolvedObject.Name == "sample-node-group" {
+			assert.Equal(t, sample.UID, event.UID, "re-sends of one group fold onto one UID")
+			assert.Equal(t, int32(2), event.Count)
+		}
+	}
+
+	// One minute later the document drops idle-node-group, and one minute after that
+	// lists it again. Both sweeps fall inside the re-emit interval of its last send, so
+	// only a group that was forgotten while unlisted is sent again at once.
+	onlySample := strings.Replace(casStatusYAMLFixture, `name: "idle-node-group"`, `name: ""`, 1)
+	now = now.Add(time.Minute)
+	c.sweep(casStatusConfigMap(onlySample))
+	assert.Empty(t, drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason))
+
+	now = now.Add(time.Minute)
+	c.sweep(casStatusConfigMap(casStatusYAMLFixture))
+	back := drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason)
+	require.Len(t, back, 1, "a group listed again is reported at once, not after the interval")
+	assert.Equal(t, "idle-node-group", back[0].InvolvedObject.Name)
+}
+
+// TestCASCollector_ReportsLegacyManagedNodeGroups: the pre-1.30 text format names its
+// node groups too, without sizes.
+func TestCASCollector_ReportsLegacyManagedNodeGroups(t *testing.T) {
+	now := casFixtureNow
+	c, batchChan := newTestCASCollector(func() time.Time { return now })
+
+	c.sweep(casStatusConfigMap(casStatusLegacyFixture))
+	events := drainCASEventsWithReason(t, batchChan, nodeGroupAutoscaledReason)
+	messages := make(map[string]string, len(events))
+	for _, event := range events {
+		messages[event.InvolvedObject.Name] = event.Message
+	}
+	assert.Equal(t, map[string]string{
+		"eks-workers-2c1f9d3b-a8e2-4f11-9c3e-8b7a6d5e4f30": "Cluster Autoscaler manages node group eks-workers-2c1f9d3b-a8e2-4f11-9c3e-8b7a6d5e4f30",
+		"eks-spot-9f2b1c7d-3a4e-4c8b-b1d6-2e9f0a7c5b41":    "Cluster Autoscaler manages node group eks-spot-9f2b1c7d-3a4e-4c8b-b1d6-2e9f0a7c5b41",
+	}, messages, "no sizes in the legacy format, so none in the message")
 }

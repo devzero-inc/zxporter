@@ -123,6 +123,7 @@ func TestUnifiedExporter_SnapshotState(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 		"node-1",
 		log,
 	)
