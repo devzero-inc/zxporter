@@ -7,8 +7,9 @@ import "time"
 // JVM and Node.js, which have their own dedicated metric types for historical
 // and payload-shape reasons. Scoped to existence + version, same as Node.js.
 type RuntimeProcessMetric struct {
-	// Runtime is the detected runtime name: "dotnet" | "go" |
-	// "graalvm-native-image" | "python" | "ruby" | "deno" | "bun" | "java".
+	// Runtime is the detected runtime name: "nodejs" | "dotnet" | "go" |
+	// "rust" | "c" | "cpp" | "graalvm-native-image" | "python" | "ruby" |
+	// "deno" | "bun" | "java".
 	//
 	// "java" appears here only for a JVM with no hsperfdata file (it cannot
 	// write /tmp/hsperfdata_<user>/<pid> — readOnlyRootFilesystem with no

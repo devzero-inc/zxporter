@@ -1,8 +1,10 @@
 package nodemon
 
 import (
+	"bytes"
 	"debug/buildinfo"
 	"debug/elf"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +13,7 @@ import (
 
 // This file implements detection + passive version resolution for every runtime
 // except the JVM: Node.js, .NET, Go, GraalVM native-image, Python, Ruby, Deno,
-// and Bun. Deliberately scoped to existence + version — no live heap/GC stats
+// Bun, Rust, and C/C++. Deliberately scoped to existence + version — no live heap/GC stats
 // (none of these expose an hsperfdata-equivalent counters file), and nothing is
 // ever executed: resolution only reads /proc pseudo-files and, where needed, a
 // bounded prefix of the on-disk binary. The JVM keeps its own jvm_* pipeline
@@ -24,11 +26,12 @@ import (
 //     stable process name — node, dotnet, python, ruby, deno, bun. Matched by
 //     classifyRuntimeProcess during the /proc walk, same as java.
 //   - probes (probeRuntimeProcess): compiled binaries named after the app — Go
-//     binaries (detected via the embedded build info every Go binary carries)
-//     and GraalVM native-image binaries (detected via the SubstrateVM image-heap
-//     ELF section). Probing opens the process's executable, so it only runs for
-//     processes that already resolved to a Kubernetes container cgroup and were
-//     not classified by comm/cmdline.
+//     binaries (detected via the embedded build info every Go binary carries),
+//     GraalVM native-image binaries (detected via the SubstrateVM image-heap
+//     ELF section), Rust, and, last, plain C/C++ (see probeNativeKind). Probing
+//     opens the process's executable, so it only runs for processes that
+//     already resolved to a Kubernetes container cgroup and were not classified
+//     by comm/cmdline.
 
 // runtime names reported in RuntimeProcessMetric.Runtime.
 const (
@@ -41,6 +44,8 @@ const (
 	runtimeNameDeno    = "deno"
 	runtimeNameBun     = "bun"
 	runtimeNameRust    = "rust"
+	runtimeNameC       = "c"
+	runtimeNameCPP     = "cpp"
 	// runtimeNameJava is only ever reported for a JVM that has no hsperfdata
 	// file — see the processKindJava branch in discoverRuntimeProcesses. A JVM
 	// with hsperfdata goes to the dedicated JVMMetric pipeline instead and is
@@ -92,6 +97,12 @@ var (
 	// embeds in panic/backtrace metadata — the fallback detection signal for
 	// binaries whose .comment section was stripped.
 	rustcPathMarkerRe = regexp.MustCompile(`(/rustc/[0-9a-f]{40}/)`)
+	// clangCommentVersionRe / gccCommentVersionRe match the compiler stamps in
+	// an ELF .comment section, e.g. "clang version 17.0.6" (also "Ubuntu clang
+	// version 18.1.3 (1ubuntu1)") and "GCC: (Debian 12.2.0-14) 12.2.0". The
+	// version reported for C/C++ is this toolchain version, the analog of Rust's.
+	clangCommentVersionRe = regexp.MustCompile(`clang version (\d+\.\d+\.\d+)`)
+	gccCommentVersionRe   = regexp.MustCompile(`GCC: \([^)]*\) (\d+\.\d+(?:\.\d+)?)`)
 	// javaPathVersionRe extracts a JDK version from a filesystem path that names
 	// one, e.g. /usr/lib/jvm/java-21-openjdk/bin/java, /usr/lib/jvm/jdk-17.0.9,
 	// /usr/lib/jvm/zulu11.60.19-ca-jdk11.0.17. Distro and vendor layouts all put
@@ -310,6 +321,10 @@ func runtimeNameForKind(kind processKind) string {
 		return runtimeNameBun
 	case processKindRust:
 		return runtimeNameRust
+	case processKindC:
+		return runtimeNameC
+	case processKindCPP:
+		return runtimeNameCPP
 	default:
 		return ""
 	}
@@ -326,6 +341,8 @@ func resolveRuntimeVersion(kind processKind, pidDir string) (version, source str
 		return resolveGraalVMVersion(pidDir)
 	case processKindRust:
 		return resolveRustVersion(pidDir)
+	case processKindC, processKindCPP:
+		return resolveNativeVersion(pidDir)
 	default:
 		for _, d := range extraRuntimeDetectors {
 			if d.kind == kind {
@@ -428,6 +445,11 @@ func probeRuntimeProcess(e procEntry) processKind {
 		return processKindRuby
 	case base == nodeBinName:
 		return processKindNode
+	case isNativeWrapperName(base):
+		// Shells, init shims and idle helpers are C binaries, but they are not
+		// the workload, and reporting them would tag nearly every container as
+		// C (see nativeWrapperNames). Returned before the expensive checks below.
+		return processKindUnknown
 	}
 
 	// Every Go binary embeds build info (module + toolchain version) in a
@@ -445,9 +467,22 @@ func probeRuntimeProcess(e procEntry) processKind {
 	// .NET's default deployment shape is an apphost: a small native launcher
 	// named after the app (comm "myapp", no "dotnet" anywhere in cmdline) that
 	// loads libcoreclr. The mapped coreclr shared object is the reliable marker.
+	//
+	// The same holds for native hosts that embed an interpreter (uWSGI and
+	// mod_wsgi-style servers embed libpython, Passenger-style ones libruby,
+	// Electron-style ones libnode): the host binary is C, but the memory and
+	// CPU behaviour that sizing decisions depend on is the interpreter's, so
+	// they report as that runtime rather than falling through to C/C++.
 	maps := readFileCapped(filepath.Join(e.PidDir, "maps"), maxMapsReadBytes)
-	if strings.Contains(maps, "/libcoreclr.so") {
+	switch {
+	case strings.Contains(maps, "/libcoreclr.so"):
 		return processKindDotnet
+	case strings.Contains(maps, "/libpython"):
+		return processKindPython
+	case strings.Contains(maps, "/libruby"):
+		return processKindRuby
+	case strings.Contains(maps, "/libnode.so"):
+		return processKindNode
 	}
 
 	// Last resort (most expensive — bounded streamed content scan, memoized per
@@ -460,7 +495,170 @@ func probeRuntimeProcess(e procEntry) processKind {
 		return processKindRust
 	}
 
-	return processKindUnknown
+	// Whatever native ELF executable is left is C or C++.
+	return probeNativeKind(exePath)
+}
+
+// nativeWrapperNames are executables (by exe basename) that run as their own
+// process in many containers without being the workload: shells running an
+// entrypoint script, PID-1 init shims, and the coreutils helpers those scripts
+// park on. All are C, so without this list nearly every container would also
+// report a C runtime, which is noise to the language filter and wrong for any
+// per-runtime sizing rule (they use a few MiB and no CPU). busybox covers every
+// applet in Alpine/BusyBox images, whose exe link always names busybox.
+var nativeWrapperNames = map[string]struct{}{
+	"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {}, "ksh": {}, "mksh": {},
+	"busybox": {}, "toybox": {},
+	"tini": {}, "tini-static": {}, "dumb-init": {}, "catatonit": {}, "pause": {},
+	"su-exec": {}, "s6-svscan": {}, "s6-supervise": {}, "runsvdir": {}, "runsv": {},
+	"sleep": {}, "tail": {}, "cat": {}, "env": {}, "timeout": {}, "nohup": {}, "coreutils": {},
+}
+
+func isNativeWrapperName(s string) bool {
+	_, ok := nativeWrapperNames[s]
+	return ok
+}
+
+// maxRodataScanBytes bounds the .rodata marker scan in probeNativeKind. Large
+// C++ servers (envoy) carry tens of MiB of read-only data.
+const maxRodataScanBytes = 64 << 20 // 64MiB
+
+// Read-only-data markers probeNativeKind looks for. Each is a string literal the
+// language's standard library always compiles in, and strip cannot remove
+// .rodata, so they survive the stripped release builds distro packages ship
+// (Debian's dh_strip also deletes .comment, which is why .comment alone is not
+// the C/C++ detection signal).
+var (
+	// The Itanium-ABI typeinfo name of std::exception, emitted by both
+	// libstdc++ and libc++abi: present in any binary carrying a C++ runtime,
+	// including ones that link it statically (envoy, -static-libstdc++ builds),
+	// where DT_NEEDED names no libstdc++.
+	cppRuntimeMarker = []byte("St9exception")
+	// The env var Rust's std reads to decide on backtraces. A second Rust
+	// signal for stripped binaries whose /rustc/<hash>/ paths sit past the
+	// file-prefix scan cap: .rodata is scanned from its own offset.
+	rustRuntimeMarker = []byte("RUST_BACKTRACE")
+	// The hostfxr entry point every .NET host (apphost and the single-file
+	// host) looks up by name. Both hosts are C++ and link libstdc++: a
+	// self-contained single-file app never maps a libcoreclr.so (the runtime
+	// is inside the executable), and an apphost probed in the moment before it
+	// maps libcoreclr would otherwise be pinned as C++ by the probe memo, which
+	// only re-probes unknown results.
+	dotnetHostMarker = []byte("hostfxr_main_startupinfo")
+)
+
+// probeNativeKind classifies a native ELF executable as C or C++, after every
+// other runtime has been ruled out. C++ if it links a C++ standard library
+// dynamically (DT_NEEDED libstdc++ / libc++, kept by strip) or carries one
+// statically (cppRuntimeMarker in .rodata); C otherwise. A Rust or .NET marker
+// found in the same scan wins, since those binaries also link libstdc++ or the
+// C runtime. Returns processKindUnknown for a file that is not an ELF
+// executable or shared object (scripts, data, a foreign format).
+//
+// Other native languages (Zig, Nim, Haskell, Swift, Fortran) have no marker
+// here and report as C; none is common enough in containers to warrant one.
+func probeNativeKind(path string) processKind {
+	f, err := elf.Open(path)
+	if err != nil {
+		return processKindUnknown
+	}
+	defer func() {
+		// close errors on a read-only probe are not actionable.
+		_ = f.Close()
+	}()
+	if f.Type != elf.ET_EXEC && f.Type != elf.ET_DYN {
+		return processKindUnknown
+	}
+
+	cpp := false
+	if libs, err := f.ImportedLibraries(); err == nil {
+		for _, lib := range libs {
+			switch {
+			// An embedded interpreter linked at build time. The maps check in
+			// probeRuntimeProcess sees it too, but maps needs root or
+			// CAP_SYS_PTRACE (runtimeMetrics.runAsRoot=false) and DT_NEEDED
+			// does not.
+			case strings.HasPrefix(lib, "libpython"):
+				return processKindPython
+			case strings.HasPrefix(lib, "libruby"):
+				return processKindRuby
+			case strings.HasPrefix(lib, "libnode.so"):
+				return processKindNode
+			case strings.HasPrefix(lib, "libstdc++.so"), strings.HasPrefix(lib, "libc++.so"):
+				cpp = true
+			}
+		}
+	}
+
+	found := scanELFRodataMarkers(f, maxRodataScanBytes, rustRuntimeMarker, dotnetHostMarker, cppRuntimeMarker)
+	switch {
+	case found[0]:
+		return processKindRust
+	case found[1]:
+		return processKindDotnet
+	case cpp || found[2]:
+		return processKindCPP
+	default:
+		return processKindC
+	}
+}
+
+// scanELFRodataMarkers reports which of markers occur in f's read-only data
+// sections (.rodata and any .rodata.* the linker kept separate), reading at
+// most maxBytes in total. Streamed in chunks, so memory stays at the chunk
+// buffer whatever the section size.
+func scanELFRodataMarkers(f *elf.File, maxBytes int64, markers ...[]byte) []bool {
+	found := make([]bool, len(markers))
+	overlap := 0
+	for _, m := range markers {
+		if len(m) > overlap {
+			overlap = len(m)
+		}
+	}
+
+	const chunkSize = 1 << 20 // 1MiB reads
+	buf := make([]byte, overlap+chunkSize)
+	remainingFound := len(markers)
+	budget := maxBytes
+	for _, s := range f.Sections {
+		if s.Name != ".rodata" && !strings.HasPrefix(s.Name, ".rodata.") {
+			continue
+		}
+		if s.Type == elf.SHT_NOBITS {
+			continue
+		}
+		r := s.Open()
+		carry := 0
+		for budget > 0 && remainingFound > 0 {
+			want := int64(chunkSize)
+			if want > budget {
+				want = budget
+			}
+			n, err := io.ReadFull(r, buf[carry:int64(carry)+want])
+			budget -= int64(n)
+			if n > 0 {
+				valid := carry + n
+				for i, m := range markers {
+					if !found[i] && bytes.Contains(buf[:valid], m) {
+						found[i] = true
+						remainingFound--
+					}
+				}
+				carry = overlap - 1
+				if valid < carry {
+					carry = valid
+				}
+				copy(buf, buf[valid-carry:valid])
+			}
+			if err != nil {
+				break
+			}
+		}
+		if budget <= 0 || remainingFound == 0 {
+			break
+		}
+	}
+	return found
 }
 
 // probeELFKind inspects the ELF sections of the binary at path for runtime
@@ -553,6 +751,31 @@ func resolveRustVersion(pidDir string) (version, source string) {
 	}()
 	if m := rustCommentVersionRe.FindSubmatch(elfCommentData(f)); len(m) == 2 {
 		return string(m[1]), runtimeVersionSourceELFComment
+	}
+	return "", ""
+}
+
+// resolveNativeVersion reads the compiler version from the executable's ELF
+// .comment section, as "clang 17.0.6" or "gcc 12.2.0" (gcc and clang version
+// numbers overlap, so the bare number would be ambiguous). clang wins when both
+// stamps are present: a clang-built binary still carries the GCC stamp of the
+// distro's crt startup objects. Empty when .comment was stripped (Debian
+// packages) — the process is still reported as a detected C/C++ workload.
+func resolveNativeVersion(pidDir string) (version, source string) {
+	f, err := elf.Open(filepath.Join(pidDir, "exe"))
+	if err != nil {
+		return "", ""
+	}
+	defer func() {
+		// close errors on a read-only probe are not actionable.
+		_ = f.Close()
+	}()
+	comment := elfCommentData(f)
+	if m := clangCommentVersionRe.FindSubmatch(comment); len(m) == 2 {
+		return "clang " + string(m[1]), runtimeVersionSourceELFComment
+	}
+	if m := gccCommentVersionRe.FindSubmatch(comment); len(m) == 2 {
+		return "gcc " + string(m[1]), runtimeVersionSourceELFComment
 	}
 	return "", ""
 }
