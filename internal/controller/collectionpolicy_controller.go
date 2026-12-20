@@ -580,6 +580,7 @@ func (r *CollectionPolicyReconciler) rewireCollector(collectorType string) {
 		// EventCollector resolves those through the CollectionManager on every event, so
 		// replacing one of them is picked up without re-wiring.
 		r.wireDisruptionSourcesIntoEventCollector()
+		r.wireOOMReconcilerIntoEventCollector()
 	case collector.Node.String():
 		r.wireNodeClaimSourceIntoNodeCollector()
 	}
@@ -2581,8 +2582,10 @@ func (r *CollectionPolicyReconciler) setupOOMDetection(config *PolicyConfig) {
 			r.Log,
 		)
 
-		// Also wire the reconciler into PodCollector for dedup
+		// Also wire the reconciler into PodCollector for dedup, and into the
+		// EventCollector for pods whose sandbox cannot start for lack of memory
 		r.wireOOMReconcilerIntoPodCollector()
+		r.wireOOMReconcilerIntoEventCollector()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		r.oomReconcilerCancel = cancel
@@ -2617,6 +2620,23 @@ func (r *CollectionPolicyReconciler) wireOOMReconcilerIntoPodCollector() {
 	if pc, ok := rc.(*collector.PodCollector); ok {
 		pc.SetOOMReconciler(r.oomReconciler)
 		r.Log.Info("Wired OOM reconciler into PodCollector for deduplication")
+	}
+}
+
+// wireOOMReconcilerIntoEventCollector hands the EventCollector's pod sandbox
+// start failures to the OOM reconciler, which reports the ones caused by a pod
+// memory limit too small for the sandbox to start.
+func (r *CollectionPolicyReconciler) wireOOMReconcilerIntoEventCollector() {
+	if r.CollectionManager == nil || r.oomReconciler == nil {
+		return
+	}
+	rc := r.CollectionManager.GetCollector("event")
+	if rc == nil {
+		return
+	}
+	if ec, ok := rc.(*collector.EventCollector); ok {
+		ec.SetSandboxOOMHandler(r.oomReconciler)
+		r.Log.Info("Wired OOM reconciler into EventCollector for sandbox OOM detection")
 	}
 }
 
@@ -2985,6 +3005,7 @@ func (r *CollectionPolicyReconciler) setupAllCollectors(
 	)
 
 	r.wireDisruptionSourcesIntoEventCollector()
+	r.wireOOMReconcilerIntoEventCollector()
 	r.wireNodeClaimSourceIntoNodeCollector()
 
 	// Start the collection manager with all collectors

@@ -233,14 +233,20 @@ func (c *PodCollector) handlePodUpdate(oldPod, newPod *corev1.Pod) {
 	// Send the basic pod update
 	c.handlePodEvent(newPod, EventTypeUpdate)
 
-	// Check for container events like OOMKilled and CrashLoopBackOff
+	// Check for container events like restarts and CrashLoopBackOff
 	c.checkForContainerEvents(oldPod, newPod)
+
+	// Report OOM kills the update reveals
+	for _, kill := range newOOMKills(oldPod, newPod) {
+		c.handleOOMKill(newPod, kill)
+	}
 
 	// Track startup lifecycle phase transitions
 	c.trackStartupLifecycle(oldPod, newPod)
 }
 
-// checkForContainerEvents checks for container-specific events like OOMKilled
+// checkForContainerEvents checks for container-specific events like restarts
+// and CrashLoopBackOff. OOM kills are reported by handleOOMKill.
 func (c *PodCollector) checkForContainerEvents(oldPod, newPod *corev1.Pod) {
 	// Create maps of old container statuses for efficient lookup
 	oldStatuses := make(map[string]corev1.ContainerStatus)
@@ -256,7 +262,6 @@ func (c *PodCollector) checkForContainerEvents(oldPod, newPod *corev1.Pod) {
 		// 1. Container started (wasn't running before, is running now)
 		// 2. Container stopped (was running before, isn't running now)
 		// 3. Container restarted (restart count increased)
-		// 4. Container OOMKilled
 
 		// Check for container start
 		if (!exists || oldStatus.State.Running == nil) && newStatus.State.Running != nil {
@@ -270,58 +275,6 @@ func (c *PodCollector) checkForContainerEvents(oldPod, newPod *corev1.Pod) {
 
 		// Check for container restart
 		if exists && newStatus.RestartCount > oldStatus.RestartCount {
-			// reason := "containerRestarted"
-
-			// Check if the restart was due to OOM
-			terminated := newStatus.LastTerminationState.Terminated
-			isOOM := terminated != nil && (terminated.Reason == ReasonOOMKilled ||
-				(terminated.Reason == ReasonStartError && strings.Contains(strings.ToLower(terminated.Message), "oom")))
-			if isOOM {
-				// reason = "containerOOMKilled"
-				c.logger.Info("Container OOM killed",
-					"namespace", newPod.Namespace,
-					"pod", newPod.Name,
-					"container", newStatus.Name)
-
-				// Report OOM event to telemetry
-				if c.telemetryLogger != nil {
-					c.telemetryLogger.Report(
-						gen.LogLevel_LOG_LEVEL_WARN,
-						"PodCollector",
-						"Container OOM killed",
-						fmt.Errorf(
-							"container %s in pod %s/%s was OOM killed",
-							newStatus.Name,
-							newPod.Namespace,
-							newPod.Name,
-						),
-						map[string]string{
-							"namespace":    newPod.Namespace,
-							"pod":          newPod.Name,
-							"container":    newStatus.Name,
-							"restartCount": fmt.Sprintf("%d", newStatus.RestartCount),
-							"exitCode": fmt.Sprintf(
-								"%d",
-								newStatus.LastTerminationState.Terminated.ExitCode,
-							),
-							"terminationReason": newStatus.LastTerminationState.Terminated.Reason,
-							"zxporter_version":  version.Get().String(),
-						},
-					)
-				}
-
-				// Emit structured OOM event for direct path (backend)
-				c.emitContainerOOMEvent(newPod, newStatus)
-
-				// Publish OOM directly to MPA stream (operator) — bypasses lossy pipeline
-				c.logger.Info("OOM detected by informer, publishing to MPA stream (direct path)",
-					"namespace", newPod.Namespace,
-					"pod", newPod.Name,
-					"container", newStatus.Name,
-					"restartCount", newStatus.RestartCount)
-				c.publishOOMToMpaStream(newPod, newStatus)
-			}
-
 			c.sendContainerEvent(newPod, newStatus.Name, EventTypeContainerRestarted, &newStatus)
 		}
 
@@ -470,35 +423,81 @@ func getWorkloadInfo(pod *corev1.Pod) (name, kind string) {
 	}
 }
 
-// getContainerResources returns the memory request, limit, and usage for a container.
+// getContainerResources returns the memory request and limit of a regular or
+// init container.
 func getContainerResources(pod *corev1.Pod, containerName string) (requestBytes, limitBytes int64) {
-	for _, c := range pod.Spec.Containers {
-		if c.Name == containerName {
-			if req, ok := c.Resources.Requests[corev1.ResourceMemory]; ok {
-				requestBytes = req.Value()
-			}
-			if lim, ok := c.Resources.Limits[corev1.ResourceMemory]; ok {
-				limitBytes = lim.Value()
-			}
-			return
-		}
+	c := findContainerSpec(pod, containerName)
+	if c == nil {
+		return 0, 0
 	}
-	return 0, 0
+	if req, ok := c.Resources.Requests[corev1.ResourceMemory]; ok {
+		requestBytes = req.Value()
+	}
+	if lim, ok := c.Resources.Limits[corev1.ResourceMemory]; ok {
+		limitBytes = lim.Value()
+	}
+	return requestBytes, limitBytes
+}
+
+// handleOOMKill reports one OOM kill: to telemetry, to the backend as a
+// structured event, and to the operator over the MPA stream when it can resize
+// the container.
+func (c *PodCollector) handleOOMKill(pod *corev1.Pod, kill containerOOMKill) {
+	status := kill.status
+	c.logger.Info("Container OOM killed",
+		"namespace", pod.Namespace,
+		"pod", pod.Name,
+		"container", status.Name,
+		"initContainer", kill.init,
+		"final", kill.final,
+		"restartCount", status.RestartCount)
+
+	if c.telemetryLogger != nil {
+		c.telemetryLogger.Report(
+			gen.LogLevel_LOG_LEVEL_WARN,
+			"PodCollector",
+			"Container OOM killed",
+			fmt.Errorf(
+				"container %s in pod %s/%s was OOM killed",
+				status.Name,
+				pod.Namespace,
+				pod.Name,
+			),
+			map[string]string{
+				"namespace":         pod.Namespace,
+				"pod":               pod.Name,
+				"container":         status.Name,
+				"restartCount":      fmt.Sprintf("%d", status.RestartCount),
+				"exitCode":          fmt.Sprintf("%d", kill.terminated.ExitCode),
+				"terminationReason": kill.terminated.Reason,
+				"initContainer":     fmt.Sprintf("%t", kill.init),
+				"final":             fmt.Sprintf("%t", kill.final),
+				"zxporter_version":  version.Get().String(),
+			},
+		)
+	}
+
+	// Emit structured OOM event for direct path (backend)
+	c.emitContainerOOMEvent(pod, kill)
+
+	if !kill.sizable {
+		return
+	}
+	// Publish OOM directly to MPA stream (operator) — bypasses lossy pipeline.
+	// Off the informer goroutine: naming a CronJob's pod reads the API server.
+	go c.publishOOMToMpaStream(pod, kill)
 }
 
 // emitContainerOOMEvent sends a structured OOM event through the batch channel.
-func (c *PodCollector) emitContainerOOMEvent(pod *corev1.Pod, status corev1.ContainerStatus) {
+func (c *PodCollector) emitContainerOOMEvent(pod *corev1.Pod, kill containerOOMKill) {
+	status := kill.status
 	workloadName, workloadKind := getWorkloadInfo(pod)
 	requestBytes, limitBytes := getContainerResources(pod, status.Name)
 
-	var exitCode int32
-	var usageBytes int64
-	if status.LastTerminationState.Terminated != nil {
-		exitCode = status.LastTerminationState.Terminated.ExitCode
-	}
+	exitCode := kill.terminated.ExitCode
 	// Memory usage at OOM time is not directly available from status;
 	// use the limit as an approximation (OOM means usage >= limit)
-	usageBytes = limitBytes
+	usageBytes := limitBytes
 
 	c.batchChan <- CollectedResource{
 		ResourceType: ContainerOOMEvent,
@@ -541,7 +540,12 @@ func (c *PodCollector) SetOOMReconciler(reconciler OOMReconcilerMarker) {
 // publishOOMToMpaStream sends an OOM event directly to the MPA gRPC stream,
 // bypassing the combinedChannel pipeline that can silently drop events.
 // This gives the dakr operator a real-time OOM signal (~1-2s latency).
-func (c *PodCollector) publishOOMToMpaStream(pod *corev1.Pod, status corev1.ContainerStatus) {
+//
+// Naming a CronJob's pod reads its Job from the API server, so this runs off
+// the informer goroutine (see handleOOMKill). When the read fails the kill is
+// not marked seen, and the reconciler's sweep publishes it later.
+func (c *PodCollector) publishOOMToMpaStream(pod *corev1.Pod, kill containerOOMKill) {
+	status := kill.status
 	// Snapshot the publisher and reconciler under the read lock so the
 	// actual publish (which may block on the client channel) runs unlocked.
 	c.mu.RLock()
@@ -553,13 +557,18 @@ func (c *PodCollector) publishOOMToMpaStream(pod *corev1.Pod, status corev1.Cont
 		return
 	}
 
-	snapshot := BuildOOMSnapshot(pod, status)
+	snapshot, err := buildOperatorOOMSnapshot(context.Background(), c.client, pod, status)
+	if err != nil {
+		c.logger.Info("Cannot name the OOM-killed container's workload yet, leaving it to the OOM reconciler",
+			"namespace", pod.Namespace, "pod", pod.Name, "container", status.Name, "error", err.Error())
+		return
+	}
 
 	publisher.PublishMetrics(snapshot, time.Now())
 
 	// Mark as seen in the reconciler so the periodic sweep doesn't re-publish
 	if reconciler != nil {
-		reconciler.MarkSeen(pod.Namespace, pod.Name, status.Name, status.RestartCount)
+		reconciler.MarkSeen(pod.Namespace, pod.Name, status.Name, oomKillID(kill))
 	}
 
 	c.logger.Info("OOM event published to MPA stream via direct path",
