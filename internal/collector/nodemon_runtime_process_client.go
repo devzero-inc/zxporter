@@ -22,8 +22,26 @@ type NodemonRuntimeProcessMetrics struct {
 	Version       string `json:"version,omitempty"`
 	VersionSource string `json:"version_source,omitempty"`
 
-	RawCmdline string    `json:"raw_cmdline,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	RawCmdline string `json:"raw_cmdline,omitempty"`
+
+	// GoEnv mirrors nodemon.GoEnv: set only for runtime "go" when nodemon
+	// could read the process's environ, nil when that is unknown.
+	GoEnv *RuntimeGoEnv `json:"go_env,omitempty"`
+
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// RuntimeGoEnv is the GOMEMLIMIT / GOGC a Go process started with, read by
+// nodemon from /proc/<pid>/environ and validated there against the syntax the
+// Go runtime accepts. An empty field means the variable is not set (or holds a
+// value the runtime ignores). The keys keep the env var names in both the
+// nodemon response and the snapshot sent to dakr.
+//
+// It is not stripped when env var collection is disabled (see StripEnvVars):
+// like the parsed JVM flags, it carries only a validated number or "off".
+type RuntimeGoEnv struct {
+	GOMEMLIMIT string `json:"GOMEMLIMIT,omitempty"`
+	GOGC       string `json:"GOGC,omitempty"`
 }
 
 // IndexRuntimeProcessMetricsByContainer indexes generic-runtime metrics by
@@ -65,6 +83,10 @@ type ContainerRuntimeProcess struct {
 	Version       string `json:"version,omitempty"`
 	VersionSource string `json:"versionSource,omitempty"`
 	RawCmdline    string `json:"rawCmdline,omitempty"`
+	// GoEnv is absent when nodemon could not read the process's environ (or the
+	// runtime is not Go), and an empty object when it could and neither
+	// variable is set.
+	GoEnv *RuntimeGoEnv `json:"goEnv,omitempty"`
 }
 
 // RuntimeProcessesFromNodemon converts the generic-runtime metric entries for a
@@ -77,6 +99,7 @@ func RuntimeProcessesFromNodemon(metrics []NodemonRuntimeProcessMetrics) []Conta
 			Version:       m.Version,
 			VersionSource: m.VersionSource,
 			RawCmdline:    m.RawCmdline,
+			GoEnv:         m.GoEnv,
 		})
 	}
 	return out

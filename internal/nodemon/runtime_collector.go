@@ -132,7 +132,7 @@ func (c *RuntimeCollector) QueryRuntimeSnapshot() (RuntimeMetrics, SnapshotSecti
 	collectedAt := c.cachedAt
 	return RuntimeMetrics{
 			JVM:      cloneJVMMetrics(c.cachedMetrics.JVM),
-			Runtimes: slices.Clone(c.cachedMetrics.Runtimes),
+			Runtimes: cloneRuntimeProcessMetrics(c.cachedMetrics.Runtimes),
 		}, SnapshotSectionStatus{
 			State:       state,
 			CollectedAt: &collectedAt,
@@ -147,6 +147,14 @@ func cloneJVMMetrics(metrics []JVMMetric) []JVMMetric {
 		cloned[i].FlagsExtracted.XmxBytes = cloneValuePointer(metrics[i].FlagsExtracted.XmxBytes)
 		cloned[i].FlagsExtracted.MaxRamPercentage = cloneValuePointer(metrics[i].FlagsExtracted.MaxRamPercentage)
 		cloned[i].FlagsExtracted.UseContainerSupport = cloneValuePointer(metrics[i].FlagsExtracted.UseContainerSupport)
+	}
+	return cloned
+}
+
+func cloneRuntimeProcessMetrics(metrics []RuntimeProcessMetric) []RuntimeProcessMetric {
+	cloned := slices.Clone(metrics)
+	for i := range cloned {
+		cloned[i].GoEnv = cloneValuePointer(metrics[i].GoEnv)
 	}
 	return cloned
 }
@@ -328,6 +336,12 @@ func buildRuntimeProcessMetrics(
 		if !ok {
 			continue
 		}
+		// Read every cycle rather than cached with the version: a failed read is
+		// "unknown" and must not stick, and environ is a few KiB.
+		var goEnv *GoEnv
+		if proc.Kind == processKindGo {
+			goEnv = readGoEnv(proc.PidDir)
+		}
 		metrics = append(metrics, RuntimeProcessMetric{
 			Runtime:       proc.Runtime,
 			NodeName:      nodeName,
@@ -340,6 +354,7 @@ func buildRuntimeProcessMetrics(
 			Version:       info.Version,
 			VersionSource: info.Source,
 			RawCmdline:    proc.CmdLine,
+			GoEnv:         goEnv,
 			Timestamp:     time.Now().UTC(),
 		})
 	}

@@ -78,9 +78,19 @@ Example entry:
   "version": "1.26.3",
   "version_source": "buildinfo",
   "raw_cmdline": "caddy run --config /etc/caddy/Caddyfile",
+  "go_env": {"GOMEMLIMIT": "1800MiB", "GOGC": "off"},
   "timestamp": "2026-07-01T20:41:09Z"
 }
 ```
+
+`go_env` appears only on `"go"` entries. It holds the `GOMEMLIMIT` and `GOGC`
+the process started with, read from `/proc/<pid>/environ` on every cycle, so it
+includes values a Dockerfile `ENV` or `envFrom` set. It is omitted when environ
+cannot be read (nodemon without root) and is `{}` when neither variable is set.
+Only values the Go runtime accepts are reported (`GOMEMLIMIT`: a byte count with
+an optional `B`/`KiB`/`MiB`/`GiB`/`TiB` suffix, or `off`; `GOGC`: an int32 or
+`off`); anything else counts as unset, which is how Go itself treats a malformed
+`GOGC`.
 
 The zxporter collector attaches these to `ContainerMetricsSnapshot.runtimeProcesses`
 (one entry per detected runtime per container) flowing through the generic
