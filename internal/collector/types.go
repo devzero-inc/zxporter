@@ -24,6 +24,7 @@ func AllResourceTypes() []ResourceType {
 		FluxImageRepository, FluxImagePolicy, FluxImageUpdateAutomation,
 		FlaggerCanary, FlaggerMetricTemplate, FlaggerAlertProvider,
 		RuntimeClass,
+		WorkerDeployment,
 	}
 }
 
@@ -230,6 +231,12 @@ type ExcludedCNPGCluster struct {
 
 	// Name is the CNPG cluster's name
 	Name string `json:"name"`
+}
+
+// ExcludedWorkerDeployment identifies a Cursor WorkerDeployment to exclude
+type ExcludedWorkerDeployment struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // ExcludedFluxGitRepository identifies a FluxCD GitRepository to exclude

@@ -1,4 +1,4 @@
-# Runtime detection (Node.js, .NET, Go, Rust, GraalVM, Python, Ruby, Deno, Bun)
+# Runtime detection (Node.js, .NET, Go, Rust, C, C++, GraalVM, Python, Ruby, Deno, Bun)
 
 `zxporter-nodemon` automatically detects the language runtime running in every
 container on the node — no customer opt-in, no workload changes — and reports
@@ -20,6 +20,8 @@ gated by `runtimeMetrics.enabled` (default `true`).
 | .NET (`dotnet`) | comm/argv0 `dotnet`, or mapped `libcoreclr.so` (apphost-deployed apps) | `DOTNET_VERSION` env; `Microsoft.NETCore.App/<ver>/` in `/proc/<pid>/maps` |
 | Go (`go`) | embedded Go build info in the executable (probe) | build info (`go1.x.y`, prefix stripped) |
 | Rust (`rust`) | rustc toolchain stamp in the ELF `.comment` section (probe); fallback: embedded `/rustc/<hash>/` panic-metadata paths | rustc version from `.comment` (toolchain version — Rust has no runtime; empty for fully stripped binaries) |
+| C++ (`cpp`) | native ELF executable no other runtime claimed (last probe stage) that links `libstdc++`/`libc++` (DT_NEEDED) or carries one statically (the `St9exception` typeinfo name in `.rodata` — envoy, mongod) | compiler stamp in `.comment`, as `clang X.Y.Z` / `gcc X.Y.Z` (empty when `.comment` was stripped, as Debian packages do) |
+| C (`c`) | any other native ELF executable at that stage (nginx, postgres, redis, haproxy) | same as C++ |
 | GraalVM native-image (`graalvm-native-image`) | SubstrateVM ELF section in the executable (probe) | embedded `GraalVM ...` release string (best-effort) |
 | Python (`python`) | comm/argv0 `python[x[.y]]`, or interpreter exe basename (gunicorn/celery-style script comms) | `PYTHON_VERSION` env; exe basename; comm |
 | Ruby (`ruby`) | comm/argv0 `ruby`, or interpreter exe basename (puma/rails-style) | `RUBY_VERSION` env; `libruby.so.<ver>` in maps |
@@ -28,6 +30,22 @@ gated by `runtimeMetrics.enabled` (default `true`).
 
 Version may legitimately be empty (stripped/custom builds) — the workload is
 still reported as detected.
+
+C/C++ is decided by elimination, so the last probe stage guards against the
+binaries that are native but are not a C/C++ workload:
+
+- **Wrappers are never reported.** Shells, init shims (`tini`, `dumb-init`,
+  `catatonit`, `pause`, `su-exec`, s6/runit supervisors), `busybox`/`toybox`
+  applets and idle coreutils (`sleep`, `tail`, ...) are matched by exe basename
+  and dropped. Otherwise nearly every container would also report C.
+- **Native hosts of another runtime report as that runtime.** A binary that
+  maps or links `libpython` (uWSGI, mod_wsgi), `libruby` or `libnode` reports
+  as Python/Ruby/Node.js. `.rodata` markers catch stripped Rust binaries
+  (`RUST_BACKTRACE`) and .NET hosts (`hostfxr_main_startupinfo`, which covers
+  self-contained single-file apps and an apphost seen before it maps
+  libcoreclr), since those link libstdc++ too.
+- Rarer native languages (Zig, Nim, Haskell, Swift, Fortran) carry no marker
+  here and report as C.
 
 GraalVM native-image detection exists specifically because those are Java
 workloads the hsperfdata-based JVM detector cannot see (no HotSpot, no perf

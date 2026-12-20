@@ -153,6 +153,7 @@ type PolicyConfig struct {
 	ExcludedSparkApplications          []collector.ExcludedSparkApplication
 	ExcludedScheduledSparkApplications []collector.ExcludedScheduledSparkApplication
 	ExcludedCNPGClusters               []collector.ExcludedCNPGCluster
+	ExcludedWorkerDeployments          []collector.ExcludedWorkerDeployment
 	ExcludedArgoCDApplications         []collector.ExcludedArgoCDApplication
 	ExcludedArgoCDApplicationSets      []collector.ExcludedArgoCDApplicationSet
 	ExcludedFlaggerCanaries            []collector.ExcludedFlaggerCanary
@@ -339,6 +340,7 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups=kubeflow.org,resources=notebooks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch.volcano.sh,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,resources=clusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workers.cursor.com,resources=workerdeployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications;scheduledsparkapplications,verbs=get;list;watch
 
 // WorkloadRecommendation CRD for syncing in-cluster recommendations back to control plane
@@ -578,6 +580,7 @@ func (r *CollectionPolicyReconciler) rewireCollector(collectorType string) {
 		// EventCollector resolves those through the CollectionManager on every event, so
 		// replacing one of them is picked up without re-wiring.
 		r.wireDisruptionSourcesIntoEventCollector()
+		r.wireOOMReconcilerIntoEventCollector()
 	case collector.Node.String():
 		r.wireNodeClaimSourceIntoNodeCollector()
 	}
@@ -1025,6 +1028,14 @@ func (r *CollectionPolicyReconciler) createNewConfig(
 		})
 	}
 
+	// Cursor WorkerDeployments
+	for _, wd := range envSpec.Exclusions.ExcludedWorkerDeployments {
+		newConfig.ExcludedWorkerDeployments = append(newConfig.ExcludedWorkerDeployments, collector.ExcludedWorkerDeployment{
+			Namespace: wd.Namespace,
+			Name:      wd.Name,
+		})
+	}
+
 	// Argo CD Applications
 	for _, app := range envSpec.Exclusions.ExcludedArgoCDApplications {
 		newConfig.ExcludedArgoCDApplications = append(
@@ -1331,6 +1342,10 @@ func (r *CollectionPolicyReconciler) identifyAffectedCollectors(
 
 	if !reflect.DeepEqual(oldConfig.ExcludedCNPGClusters, newConfig.ExcludedCNPGClusters) {
 		affectedCollectors["cnpg_cluster"] = true
+	}
+
+	if !reflect.DeepEqual(oldConfig.ExcludedWorkerDeployments, newConfig.ExcludedWorkerDeployments) {
+		affectedCollectors[collector.WorkerDeployment.String()] = true
 	}
 
 	if !reflect.DeepEqual(
@@ -2186,6 +2201,16 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				logger,
 				r.TelemetryLogger,
 			)
+		case collector.WorkerDeployment.String():
+			replacedCollector = collector.NewWorkerDeploymentCollector(
+				r.DynamicClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedWorkerDeployments,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
 		case collector.ArgoCDApplication.String():
 			replacedCollector = collector.NewArgoCDApplicationCollector(
 				r.DynamicClient,
@@ -2557,8 +2582,10 @@ func (r *CollectionPolicyReconciler) setupOOMDetection(config *PolicyConfig) {
 			r.Log,
 		)
 
-		// Also wire the reconciler into PodCollector for dedup
+		// Also wire the reconciler into PodCollector for dedup, and into the
+		// EventCollector for pods whose sandbox cannot start for lack of memory
 		r.wireOOMReconcilerIntoPodCollector()
+		r.wireOOMReconcilerIntoEventCollector()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		r.oomReconcilerCancel = cancel
@@ -2593,6 +2620,23 @@ func (r *CollectionPolicyReconciler) wireOOMReconcilerIntoPodCollector() {
 	if pc, ok := rc.(*collector.PodCollector); ok {
 		pc.SetOOMReconciler(r.oomReconciler)
 		r.Log.Info("Wired OOM reconciler into PodCollector for deduplication")
+	}
+}
+
+// wireOOMReconcilerIntoEventCollector hands the EventCollector's pod sandbox
+// start failures to the OOM reconciler, which reports the ones caused by a pod
+// memory limit too small for the sandbox to start.
+func (r *CollectionPolicyReconciler) wireOOMReconcilerIntoEventCollector() {
+	if r.CollectionManager == nil || r.oomReconciler == nil {
+		return
+	}
+	rc := r.CollectionManager.GetCollector("event")
+	if rc == nil {
+		return
+	}
+	if ec, ok := rc.(*collector.EventCollector); ok {
+		ec.SetSandboxOOMHandler(r.oomReconciler)
+		r.Log.Info("Wired OOM reconciler into EventCollector for sandbox OOM detection")
 	}
 }
 
@@ -2961,6 +3005,7 @@ func (r *CollectionPolicyReconciler) setupAllCollectors(
 	)
 
 	r.wireDisruptionSourcesIntoEventCollector()
+	r.wireOOMReconcilerIntoEventCollector()
 	r.wireNodeClaimSourceIntoNodeCollector()
 
 	// Start the collection manager with all collectors
@@ -3886,6 +3931,30 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 				r.TelemetryLogger,
 			),
 			name: collector.CNPGCluster,
+		},
+		{
+			// factory is set: the Cursor worker-pool CRD can be installed after zxporter.
+			collector: collector.NewWorkerDeploymentCollector(
+				r.DynamicClient,
+				config.TargetNamespaces,
+				config.ExcludedWorkerDeployments,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.WorkerDeployment,
+			factory: func() collector.ResourceCollector {
+				return collector.NewWorkerDeploymentCollector(
+					r.DynamicClient,
+					config.TargetNamespaces,
+					config.ExcludedWorkerDeployments,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
 		},
 		{
 			// factory is set: Argo CD is frequently installed after zxporter, so
@@ -4938,6 +5007,16 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 					newConfig.ExcludedCNPGClusters,
 					collector.DefaultMaxBatchSize,
 					newConfig.UpdateInterval,
+					logger,
+					r.TelemetryLogger,
+				)
+			case collector.WorkerDeployment.String():
+				replacedCollector = collector.NewWorkerDeploymentCollector(
+					r.DynamicClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedWorkerDeployments,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
 					logger,
 					r.TelemetryLogger,
 				)

@@ -1,8 +1,10 @@
 package nodemon
 
 import (
+	"debug/elf"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -224,12 +226,25 @@ func TestProbeRuntimeProcess(t *testing.T) {
 		assert.Equal(t, processKindPython, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "gunicorn"}))
 	})
 
-	t.Run("dotnet apphost via mapped libcoreclr", func(t *testing.T) {
-		pidDir := t.TempDir()
-		writePidFile(t, pidDir, "maps", []byte(
-			"7f0000000000-7f0000001000 r-xp 00000000 00:00 1 /usr/share/dotnet/shared/Microsoft.NETCore.App/8.0.11/libcoreclr.so\n"))
-		assert.Equal(t, processKindDotnet, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "myapp"}))
-	})
+	// A native host whose maps show an embedded runtime reports as that
+	// runtime. The exe is a C ELF, so without the maps check each would
+	// report as C.
+	for _, tc := range []struct {
+		name, lib string
+		want      processKind
+	}{
+		{"dotnet apphost via mapped libcoreclr", "/usr/share/dotnet/shared/Microsoft.NETCore.App/8.0.11/libcoreclr.so", processKindDotnet},
+		{"uwsgi embedding libpython", "/usr/local/lib/libpython3.12.so.1.0", processKindPython},
+		{"native host embedding libruby", "/usr/lib/x86_64-linux-gnu/libruby-3.1.so.3.1.2", processKindRuby},
+		{"native host embedding libnode", "/usr/lib/libnode.so.115", processKindNode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pidDir := t.TempDir()
+			writeTestELF(t, filepath.Join(pidDir, "exe"), testELF{needed: []string{"libc.so.6"}})
+			writePidFile(t, pidDir, "maps", []byte("7f0000000000-7f0000001000 r-xp 00000000 00:00 1 "+tc.lib+"\n"))
+			assert.Equal(t, tc.want, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "myapp"}))
+		})
+	}
 
 	t.Run("non-binary stays unknown", func(t *testing.T) {
 		pidDir := t.TempDir()
@@ -437,17 +452,73 @@ func TestResolveExePath_MissingSymlink(t *testing.T) {
 	assert.Empty(t, resolveExePath(pidDir))
 }
 
-// makeELFWithComment writes a minimal but valid ELF64 file containing a
-// .comment section with the given content, and returns its path. Layout:
-// ELF header, .comment data, .shstrtab data, section header table
-// (NULL, .comment, .shstrtab).
-func makeELFWithComment(t *testing.T, dir, comment string) {
+// testELF describes the minimal ELF64 file writeTestELF builds: an ELF type,
+// optional .comment and .rodata contents, and DT_NEEDED entries (emitted as
+// .dynamic + .dynstr, which is where debug/elf's ImportedLibraries reads them).
+type testELF struct {
+	typ     uint64 // e_type; 0 means ET_EXEC
+	comment string
+	rodata  string
+	needed  []string
+}
+
+// writeTestELF writes spec to path. Layout: ELF header, section data, section
+// header table (NULL, the present sections, .shstrtab last).
+func writeTestELF(t *testing.T, path string, spec testELF) {
 	t.Helper()
 
-	shstrtab := []byte("\x00.comment\x00.shstrtab\x00")
-	commentOff := uint64(64)
-	shstrtabOff := commentOff + uint64(len(comment))
-	shoff := shstrtabOff + uint64(len(shstrtab))
+	type sec struct {
+		name      string
+		typ, link uint64
+		data      []byte
+	}
+	var secs []sec
+	if spec.comment != "" {
+		secs = append(secs, sec{name: ".comment", typ: 1, data: []byte(spec.comment)}) // PROGBITS
+	}
+	if spec.rodata != "" {
+		secs = append(secs, sec{name: ".rodata", typ: 1, data: []byte(spec.rodata)})
+	}
+	if len(spec.needed) > 0 {
+		dynstr := []byte{0}
+		var dynamic []byte
+		le64 := func(v uint64) {
+			for i := 0; i < 8; i++ {
+				dynamic = append(dynamic, byte(v>>(8*i)))
+			}
+		}
+		for _, lib := range spec.needed {
+			le64(1) // DT_NEEDED
+			le64(uint64(len(dynstr)))
+			dynstr = append(append(dynstr, lib...), 0)
+		}
+		le64(0) // DT_NULL
+		le64(0)
+		// .dynstr's index is the next one after .dynamic (+1 for the NULL section).
+		secs = append(secs,
+			sec{name: ".dynamic", typ: 6, link: uint64(len(secs) + 2), data: dynamic}, // SHT_DYNAMIC
+			sec{name: ".dynstr", typ: 3, data: dynstr},                                // SHT_STRTAB
+		)
+	}
+
+	shstrtab := []byte{0}
+	nameOff := make([]uint64, len(secs))
+	for i, s := range secs {
+		nameOff[i] = uint64(len(shstrtab))
+		shstrtab = append(append(shstrtab, s.name...), 0)
+	}
+	shstrtabNameOff := uint64(len(shstrtab))
+	shstrtab = append(shstrtab, ".shstrtab\x00"...)
+	secs = append(secs, sec{name: ".shstrtab", typ: 3, data: shstrtab})
+	nameOff = append(nameOff, shstrtabNameOff)
+
+	var body []byte
+	offs := make([]uint64, len(secs))
+	for i, s := range secs {
+		offs[i] = 64 + uint64(len(body))
+		body = append(body, s.data...)
+	}
+	shoff := 64 + uint64(len(body))
 
 	var buf []byte
 	le := func(v uint64, n int) {
@@ -455,11 +526,15 @@ func makeELFWithComment(t *testing.T, dir, comment string) {
 			buf = append(buf, byte(v>>(8*i)))
 		}
 	}
+	typ := spec.typ
+	if typ == 0 {
+		typ = 2 // ET_EXEC
+	}
 
 	// ELF header
 	buf = append(buf, 0x7f, 'E', 'L', 'F', 2, 1, 1, 0) // magic, 64-bit, LE, current
 	buf = append(buf, make([]byte, 8)...)              // padding
-	le(2, 2)                                           // e_type ET_EXEC
+	le(typ, 2)                                         // e_type
 	le(0x3e, 2)                                        // e_machine EM_X86_64
 	le(1, 4)                                           // e_version
 	le(0, 8)                                           // e_entry
@@ -470,29 +545,41 @@ func makeELFWithComment(t *testing.T, dir, comment string) {
 	le(0, 2)                                           // e_phentsize
 	le(0, 2)                                           // e_phnum
 	le(64, 2)                                          // e_shentsize
-	le(3, 2)                                           // e_shnum
-	le(2, 2)                                           // e_shstrndx
+	le(uint64(len(secs)+1), 2)                         // e_shnum
+	le(uint64(len(secs)), 2)                           // e_shstrndx (.shstrtab, last)
 
-	buf = append(buf, comment...)
-	buf = append(buf, shstrtab...)
+	buf = append(buf, body...)
 
-	section := func(nameOff, typ uint64, off, size uint64) {
+	section := func(nameOff, typ, link, off, size, entsize uint64) {
 		le(nameOff, 4) // sh_name
 		le(typ, 4)     // sh_type
 		le(0, 8)       // sh_flags
 		le(0, 8)       // sh_addr
 		le(off, 8)     // sh_offset
 		le(size, 8)    // sh_size
-		le(0, 4)       // sh_link
+		le(link, 4)    // sh_link
 		le(0, 4)       // sh_info
 		le(1, 8)       // sh_addralign
-		le(0, 8)       // sh_entsize
+		le(entsize, 8) // sh_entsize
 	}
-	section(0, 0, 0, 0)                                // NULL
-	section(1, 1, commentOff, uint64(len(comment)))    // .comment PROGBITS
-	section(10, 3, shstrtabOff, uint64(len(shstrtab))) // .shstrtab STRTAB
+	section(0, 0, 0, 0, 0, 0) // NULL
+	for i, s := range secs {
+		var entsize uint64
+		if s.typ == 6 {
+			entsize = 16
+		}
+		section(nameOff[i], s.typ, s.link, offs[i], uint64(len(s.data)), entsize)
+	}
 
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "exe"), buf, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, buf, 0o755))
+}
+
+// makeELFWithComment writes a test ELF with only a .comment section as the
+// fake process's exe.
+func makeELFWithComment(t *testing.T, dir, comment string) {
+	t.Helper()
+	writeTestELF(t, filepath.Join(dir, "exe"), testELF{comment: comment})
 }
 
 func TestProbeAndResolveRust_ELFComment(t *testing.T) {
@@ -521,10 +608,79 @@ func TestProbeRust_PathMarkerFallback(t *testing.T) {
 	assert.Empty(t, src)
 }
 
-func TestProbeRust_CommentWithoutRustcIsNotRust(t *testing.T) {
+// TestProbeNativeKind covers the last probe stage: a native ELF executable no
+// other runtime claimed is C or C++, with the C++ standard library (linked
+// dynamically or statically) as the dividing signal, and Rust/.NET markers in
+// .rodata taking precedence over both.
+func TestProbeNativeKind(t *testing.T) {
+	cases := []struct {
+		name string
+		spec testELF
+		want processKind
+	}{
+		{"gcc-stamped C binary without rustc stamp", testELF{comment: "GCC: (GNU) 12.2.0\x00"}, processKindC},
+		{"stripped C binary: no .comment, libc only", testELF{needed: []string{"libc.so.6"}}, processKindC},
+		{"dynamically linked libstdc++", testELF{needed: []string{"libm.so.6", "libstdc++.so.6", "libc.so.6"}}, processKindCPP},
+		{"dynamically linked libc++", testELF{needed: []string{"libc++.so.1", "libc.so.6"}}, processKindCPP},
+		{"statically linked C++ runtime (envoy shape)", testELF{rodata: "abc\x00St9exception\x00xyz", needed: []string{"libc.so.6"}}, processKindCPP},
+		{"stripped Rust binary linking libstdc++", testELF{rodata: "St9exception\x00RUST_BACKTRACE\x00", needed: []string{"libstdc++.so.6"}}, processKindRust},
+		{".NET host before libcoreclr is mapped, or self-contained single-file", testELF{rodata: "hostfxr_main_startupinfo\x00", needed: []string{"libstdc++.so.6"}}, processKindDotnet},
+		{"uwsgi linking libpython, maps unreadable", testELF{needed: []string{"libpython3.12.so.1.0", "libc.so.6"}}, processKindPython},
+		{"host linking libruby, maps unreadable", testELF{needed: []string{"libruby.so.3.3", "libc.so.6"}}, processKindRuby},
+		{"host linking libnode, maps unreadable", testELF{needed: []string{"libnode.so.115", "libstdc++.so.6"}}, processKindNode},
+		{"relocatable object is not an executable", testELF{typ: 1, comment: "GCC: (GNU) 12.2.0\x00"}, processKindUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pidDir := t.TempDir()
+			writeTestELF(t, filepath.Join(pidDir, "exe"), tc.spec)
+			assert.Equal(t, tc.want, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "nginx"}))
+		})
+	}
+}
+
+func TestScanELFRodataMarkers_MarkerSpanningChunkBoundary(t *testing.T) {
+	// Put the marker across the 1MiB chunk boundary of the .rodata scan.
+	rodata := strings.Repeat("x", (1<<20)-5) + "St9exception" + "tail"
+	path := filepath.Join(t.TempDir(), "exe")
+	writeTestELF(t, path, testELF{rodata: rodata})
+	f, err := elf.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	assert.Equal(t, []bool{true}, scanELFRodataMarkers(f, maxRodataScanBytes, cppRuntimeMarker))
+}
+
+func TestProbeRuntimeProcess_NativeWrapperIsNotReported(t *testing.T) {
+	// The exe link names the wrapper and resolves to a real C ELF, so only
+	// the wrapper check keeps it out of the C bucket.
 	pidDir := t.TempDir()
-	makeELFWithComment(t, pidDir, "GCC: (GNU) 12.2.0\x00")
-	assert.Equal(t, processKindUnknown, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "nginx"}))
+	target := filepath.Join(t.TempDir(), "bin", "sh")
+	writeTestELF(t, target, testELF{comment: "GCC: (GNU) 12.2.0\x00", needed: []string{"libc.so.6"}})
+	require.NoError(t, os.Symlink(target, filepath.Join(pidDir, "exe")))
+	assert.Equal(t, processKindUnknown, probeRuntimeProcess(procEntry{PidDir: pidDir, Comm: "sh"}))
+}
+
+func TestResolveNativeVersion(t *testing.T) {
+	cases := []struct {
+		name, comment, want string
+	}{
+		{"gcc", "GCC: (Debian 12.2.0-14) 12.2.0\x00", "gcc 12.2.0"},
+		{"clang wins over the crt objects' gcc stamp", "GCC: (GNU) 12.2.0\x00Ubuntu clang version 18.1.3 (1ubuntu1)\x00", "clang 18.1.3"},
+		{"stripped .comment", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pidDir := t.TempDir()
+			writeTestELF(t, filepath.Join(pidDir, "exe"), testELF{comment: tc.comment, needed: []string{"libc.so.6"}})
+			v, src := resolveRuntimeVersion(processKindC, pidDir)
+			assert.Equal(t, tc.want, v)
+			if tc.want == "" {
+				assert.Empty(t, src)
+			} else {
+				assert.Equal(t, runtimeVersionSourceELFComment, src)
+			}
+		})
+	}
 }
 
 // TestResolveJavaVersion covers the fallback path taken when a JVM has no

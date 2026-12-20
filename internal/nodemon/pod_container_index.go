@@ -22,6 +22,18 @@ type containerInfo struct {
 	Container string
 }
 
+// podInfo identifies a pod in the cluster nodemon's informer watches.
+type podInfo struct {
+	Pod       string
+	Namespace string
+}
+
+// remotePodUIDAnnotation is set by DevZero's Liqo fork on a pod offloaded to a
+// virtual node. Its value is the UID of the pod's remote copy: the pod that
+// actually runs on the edge machine, whose UID is what that machine reports in
+// kubelet stats and cgroup paths.
+const remotePodUIDAnnotation = "offloading.liqo.io/remote-pod-uid"
+
 // PodContainerIndex maintains a node-scoped containerID -> pod/namespace/container
 // mapping via a Pod informer. It requires hostPID: true to be useful, since the
 // collectors that consult it (JVMCollector, RuntimeCollector) resolve process
@@ -31,6 +43,12 @@ type containerInfo struct {
 // A single PodContainerIndex is shared across all process-introspection collectors
 // on a node rather than each owning its own Pod watch, since they all need the exact
 // same mapping.
+//
+// It also resolves pod UIDs (see LookupPod). On an edge machine behind a Liqo
+// virtual node, the pods running locally are Liqo's remote copies, whose UIDs
+// differ from the pods this informer lists; the remote-pod-uid annotation maps
+// them back. Container IDs need no such alias: Liqo reflects the remote copy's
+// container statuses, IDs included, onto the pod this informer lists.
 type PodContainerIndex struct {
 	nodeName        string
 	k8sClient       kubernetes.Interface
@@ -41,7 +59,19 @@ type PodContainerIndex struct {
 
 	mu           sync.RWMutex
 	containerMap map[string]containerInfo // containerID (hex) -> pod metadata
-	stopCh       chan struct{}
+	// podMap holds each pod under its own (canonical) UID. Aliases never go here,
+	// so an annotation can neither overwrite nor erase a canonical entry.
+	podMap map[string]podInfo
+	// aliasOwner maps an alias UID (a Liqo remote copy's, from the remote-pod-uid
+	// annotation) to the canonical UID of the one pod that owns it.
+	aliasOwner map[string]string
+	// remoteUIDs maps a pod's canonical UID to the alias it owns, so an update or
+	// delete drops exactly that pod's alias and nobody else's.
+	remoteUIDs map[string]string
+	// wantedAlias maps a pod's canonical UID to the alias its annotation asks for,
+	// granted or not, so a refused claim can be granted once the alias is freed.
+	wantedAlias map[string]string
+	stopCh      chan struct{}
 }
 
 // NewPodContainerIndex creates a PodContainerIndex. procRoot defaults to "/proc".
@@ -63,6 +93,10 @@ func NewPodContainerIndex(
 		expectHostPID: expectHostPID,
 		log:           log.WithName("pod-container-index"),
 		containerMap:  make(map[string]containerInfo),
+		podMap:        make(map[string]podInfo),
+		aliasOwner:    make(map[string]string),
+		remoteUIDs:    make(map[string]string),
+		wantedAlias:   make(map[string]string),
 		stopCh:        make(chan struct{}),
 	}
 }
@@ -72,6 +106,27 @@ func (idx *PodContainerIndex) Lookup(containerID string) (containerInfo, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	info, ok := idx.containerMap[containerID]
+	return info, ok
+}
+
+// LookupPod returns the pod with the given UID. The UID may be the pod's own or,
+// for a pod offloaded to an edge machine through Liqo, its remote copy's UID
+// (from the remote-pod-uid annotation). A canonical UID always wins over an
+// alias. A nil index finds nothing.
+func (idx *PodContainerIndex) LookupPod(uid string) (podInfo, bool) {
+	if idx == nil || uid == "" {
+		return podInfo{}, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if info, ok := idx.podMap[uid]; ok {
+		return info, true
+	}
+	owner, ok := idx.aliasOwner[uid]
+	if !ok {
+		return podInfo{}, false
+	}
+	info, ok := idx.podMap[owner]
 	return info, ok
 }
 
@@ -254,6 +309,7 @@ func (idx *PodContainerIndex) Stop() {
 func (idx *PodContainerIndex) updateContainerMap(pod *corev1.Pod) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.indexPodUIDsLocked(pod)
 	for _, cs := range pod.Status.ContainerStatuses {
 		id := stripContainerIDScheme(cs.ContainerID)
 		if id == "" {
@@ -270,6 +326,7 @@ func (idx *PodContainerIndex) updateContainerMap(pod *corev1.Pod) {
 func (idx *PodContainerIndex) removeFromContainerMap(pod *corev1.Pod) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.unindexPodUIDsLocked(pod)
 	for _, cs := range pod.Status.ContainerStatuses {
 		id := stripContainerIDScheme(cs.ContainerID)
 		if id == "" {
@@ -277,4 +334,127 @@ func (idx *PodContainerIndex) removeFromContainerMap(pod *corev1.Pod) {
 		}
 		delete(idx.containerMap, id)
 	}
+}
+
+// indexPodUIDsLocked indexes the pod under its own UID and, when it carries the
+// remote-pod-uid annotation, records that UID as the pod's alias. An alias the
+// pod no longer carries (annotation removed, or changed because Liqo recreated
+// the remote copy) is released.
+//
+// Any pod that can annotate itself can name any UID, so an alias is untrusted:
+// it is refused when it is another pod's canonical UID or an alias another pod
+// already owns, and a canonical UID that arrives later revokes an alias claimed
+// on it. A claim refused because another pod owns the alias is remembered and
+// granted when that alias is released. Callers hold idx.mu.
+func (idx *PodContainerIndex) indexPodUIDsLocked(pod *corev1.Pod) {
+	uid := string(pod.UID)
+	if uid == "" {
+		return
+	}
+	if idx.podMap == nil {
+		idx.podMap = make(map[string]podInfo)
+	}
+	if idx.aliasOwner == nil {
+		idx.aliasOwner = make(map[string]string)
+	}
+	if idx.remoteUIDs == nil {
+		idx.remoteUIDs = make(map[string]string)
+	}
+	if idx.wantedAlias == nil {
+		idx.wantedAlias = make(map[string]string)
+	}
+
+	idx.podMap[uid] = podInfo{Pod: pod.Name, Namespace: pod.Namespace}
+	if owner, ok := idx.aliasOwner[uid]; ok {
+		idx.releaseAliasLocked(owner)
+	}
+
+	remoteUID := pod.Annotations[remotePodUIDAnnotation]
+	if remoteUID == uid {
+		remoteUID = ""
+	}
+	if remoteUID == "" {
+		delete(idx.wantedAlias, uid)
+	} else {
+		idx.wantedAlias[uid] = remoteUID
+	}
+	if old, ok := idx.remoteUIDs[uid]; ok && old != remoteUID {
+		idx.releaseAliasLocked(uid)
+	}
+	if remoteUID == "" {
+		return
+	}
+	if _, isCanonical := idx.podMap[remoteUID]; isCanonical {
+		idx.log.V(1).Info("Ignoring remote pod UID that is another pod's own UID",
+			"namespace", pod.Namespace, "pod", pod.Name, "remoteUID", remoteUID)
+		return
+	}
+	if owner, taken := idx.aliasOwner[remoteUID]; taken && owner != uid {
+		idx.log.V(1).Info("Remote pod UID already claimed by another pod; waiting for it to be released",
+			"namespace", pod.Namespace, "pod", pod.Name, "remoteUID", remoteUID)
+		return
+	}
+	idx.aliasOwner[remoteUID] = uid
+	idx.remoteUIDs[uid] = remoteUID
+}
+
+// releaseAliasLocked drops the alias owned by the pod with canonical UID owner.
+// It only deletes an alias entry that owner actually owns, so one pod's cleanup
+// never removes another pod's mapping. A freed alias goes to a pod still waiting
+// for it, so a squatter that claimed it first does not block the real pod for
+// good: the informer has no resync, so the waiting pod may never be re-indexed
+// on its own. Callers hold idx.mu.
+func (idx *PodContainerIndex) releaseAliasLocked(owner string) {
+	alias, ok := idx.remoteUIDs[owner]
+	if !ok {
+		return
+	}
+	delete(idx.remoteUIDs, owner)
+	if idx.aliasOwner[alias] != owner {
+		return
+	}
+	delete(idx.aliasOwner, alias)
+	idx.grantWaitingAliasLocked(alias)
+}
+
+// grantWaitingAliasLocked gives a free alias to a live pod whose annotation
+// asks for it and that holds no alias. The lowest canonical UID wins, so the
+// outcome does not depend on map iteration order. An alias that is now some
+// pod's own UID is never granted. Callers hold idx.mu.
+func (idx *PodContainerIndex) grantWaitingAliasLocked(alias string) {
+	if _, isCanonical := idx.podMap[alias]; isCanonical {
+		return
+	}
+	winner := ""
+	for uid, wanted := range idx.wantedAlias {
+		if wanted != alias {
+			continue
+		}
+		if _, live := idx.podMap[uid]; !live {
+			continue
+		}
+		if _, holds := idx.remoteUIDs[uid]; holds {
+			continue
+		}
+		if winner == "" || uid < winner {
+			winner = uid
+		}
+	}
+	if winner == "" {
+		return
+	}
+	idx.aliasOwner[alias] = winner
+	idx.remoteUIDs[winner] = alias
+}
+
+// unindexPodUIDsLocked removes the pod's own UID, its pending claim and the
+// alias it owns. Callers hold idx.mu.
+func (idx *PodContainerIndex) unindexPodUIDsLocked(pod *corev1.Pod) {
+	uid := string(pod.UID)
+	if uid == "" {
+		return
+	}
+	delete(idx.podMap, uid)
+	delete(idx.wantedAlias, uid)
+	idx.releaseAliasLocked(uid)
 }

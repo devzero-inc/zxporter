@@ -53,6 +53,8 @@ const (
 	processKindDeno
 	processKindBun
 	processKindRust
+	processKindC
+	processKindCPP
 )
 
 // walkProcEntries scans procRoot (usually "/proc") and returns entries for

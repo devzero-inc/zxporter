@@ -48,6 +48,49 @@ type EventCollector struct {
 	// already dispatching (see SetDisruptionSources), and a plain RWMutex read would put a
 	// lock acquire on the path of every event just to serve the rare DisruptionBlocked one.
 	disruptionSources atomic.Pointer[disruptionSources]
+
+	// sandboxOOM receives the pod sandbox start failures that may be OOM kills.
+	// Set by the reconciler via SetSandboxOOMHandler once the MPA stream is up;
+	// atomic for the same reason as disruptionSources.
+	sandboxOOM atomic.Pointer[sandboxOOMHandlerRef]
+}
+
+// SandboxOOMHandler is told about a pod whose sandbox failed to start with a
+// message that may mean the pod ran out of memory. It decides whether it did,
+// and must not block: it is called on the event informer's goroutine.
+type SandboxOOMHandler interface {
+	HandleSandboxStartFailure(namespace, podName string, podUID types.UID, message string)
+}
+
+type sandboxOOMHandlerRef struct {
+	handler SandboxOOMHandler
+}
+
+// SetSandboxOOMHandler sets the handler for pod sandbox start failures.
+func (c *EventCollector) SetSandboxOOMHandler(handler SandboxOOMHandler) {
+	if handler == nil {
+		c.sandboxOOM.Store(nil)
+		return
+	}
+	c.sandboxOOM.Store(&sandboxOOMHandlerRef{handler: handler})
+}
+
+// reportSandboxOOM hands a FailedCreatePodSandBox event whose message may mean
+// an OOM kill to the handler. It runs ahead of the per-type event limit, which
+// may drop the event from collection but must not drop the kill.
+func (c *EventCollector) reportSandboxOOM(event *corev1.Event, eventType EventType) {
+	if eventType == EventTypeDelete ||
+		event.Reason != EventReasonFailedCreatePodSandBox ||
+		event.InvolvedObject.Kind != "Pod" ||
+		classifySandboxFailure(event.Message) == sandboxFailureOther {
+		return
+	}
+	ref := c.sandboxOOM.Load()
+	if ref == nil {
+		return
+	}
+	ref.handler.HandleSandboxStartFailure(
+		event.InvolvedObject.Namespace, event.InvolvedObject.Name, event.InvolvedObject.UID, event.Message)
 }
 
 // NewEventCollector creates a new collector for event resources
@@ -184,6 +227,8 @@ func (c *EventCollector) handleEvent(event *corev1.Event, eventType EventType) {
 	if c.isExcluded(event) {
 		return
 	}
+
+	c.reportSandboxOOM(event, eventType)
 
 	// Generate a type key for counting/grouping
 	typeKey := fmt.Sprintf("%s/%s/%s", event.InvolvedObject.Kind, event.Type, event.Reason)
