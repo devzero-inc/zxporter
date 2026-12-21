@@ -3,10 +3,12 @@ package goheap
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -125,6 +127,22 @@ func TestResolve_StrippedBinaryResolvesToTheSymbolTableOffset(t *testing.T) {
 	}
 }
 
+// pclntabHeader returns the bytes of the executable at path, the offset of
+// its .gopclntab section header in them and the section, for tests that
+// corrupt one.
+func pclntabHeader(t *testing.T, path string) (b []byte, shdr uint64, sec *elf.Section) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	f, err := elf.NewFile(bytes.NewReader(b))
+	require.NoError(t, err)
+	idx := slices.IndexFunc(f.Sections, func(s *elf.Section) bool { return s.Name == ".gopclntab" })
+	require.GreaterOrEqual(t, idx, 0)
+	// e_shoff at 0x28, e_shentsize at 0x3a (ELF64).
+	shdr = binary.LittleEndian.Uint64(b[0x28:]) + uint64(idx)*uint64(binary.LittleEndian.Uint16(b[0x3a:]))
+	return b, shdr, f.Sections[idx]
+}
+
 func TestResolve_RefusesWhatItCannotProbe(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds Go binaries")
@@ -155,6 +173,37 @@ func TestResolve_RefusesWhatItCannotProbe(t *testing.T) {
 		defer func() { _ = f.Close() }()
 		_, err = findFunc(f.Section(".gopclntab"), "runtime.(*gcControllerState).noSuchMethod")
 		assert.ErrorIs(t, err, ErrSymbolNotFound)
+	})
+	t.Run("pclntab header claiming more than the file holds", func(t *testing.T) {
+		b, shdr, sec := pclntabHeader(t, amd64)
+		off := sec.Offset
+		// The section header and the pclntab header agree on a 1 PiB name
+		// table, past what Go can allocate: unbounded, findFunc's make
+		// panics, and nodemon with it. (A smaller claim still takes nodemon
+		// down on Linux, as a fatal out-of-memory under overcommit.)
+		binary.LittleEndian.PutUint64(b[shdr+0x20:], 1<<51)
+		binary.LittleEndian.PutUint64(b[off+8+4*8:], 1<<50)
+
+		_, err := Resolve(bytes.NewReader(b), elf.EM_X86_64)
+		assert.ErrorIs(t, err, ErrLayout)
+	})
+	t.Run("pclntab section extending past the end of the file", func(t *testing.T) {
+		b, shdr, sec := pclntabHeader(t, amd64)
+		// Only the section header lies: the pclntab header is the real one,
+		// within every other bound.
+		binary.LittleEndian.PutUint64(b[shdr+0x20:], uint64(len(b))-sec.Offset+1)
+
+		_, err := Resolve(bytes.NewReader(b), elf.EM_X86_64)
+		assert.ErrorIs(t, err, ErrLayout)
+	})
+	t.Run("compressed pclntab section", func(t *testing.T) {
+		b, shdr, _ := pclntabHeader(t, amd64)
+		// debug/elf gives a compressed section no ReaderAt.
+		flags := binary.LittleEndian.Uint64(b[shdr+0x08:])
+		binary.LittleEndian.PutUint64(b[shdr+0x08:], flags|uint64(elf.SHF_COMPRESSED))
+
+		_, err := Resolve(bytes.NewReader(b), elf.EM_X86_64)
+		assert.ErrorIs(t, err, ErrNotGo)
 	})
 	t.Run("address off the function prologue", func(t *testing.T) {
 		f, err := elf.Open(amd64)

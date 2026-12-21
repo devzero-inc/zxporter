@@ -42,7 +42,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.11"
+  tag: "v0.3.12"
 nodemon:
   # nodemon.affinity -- optional pod affinity/anti-affinity. Leave empty so nodemon schedules on
   # EVERY node (it is the sole source of node/container metrics). Only set this if you intentionally

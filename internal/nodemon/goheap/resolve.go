@@ -84,7 +84,7 @@ func Resolve(r io.ReaderAt, arch elf.Machine) (Target, error) {
 		return Target{}, fmt.Errorf("%w: %s", ErrUnknownVersion, bi.GoVersion)
 	}
 
-	pcln := f.Section(".gopclntab")
+	pcln := pclntab(f)
 	if pcln == nil {
 		return Target{}, fmt.Errorf("%w: no .gopclntab section", ErrNotGo)
 	}
@@ -107,6 +107,30 @@ func Resolve(r io.ReaderAt, arch elf.Machine) (Target, error) {
 	}
 	return Target{FileOffset: off, GoVersion: bi.GoVersion, Offsets: offsets}, nil
 }
+
+// pclntab returns the executable's pclntab section. Internally linked
+// position-independent executables from Go 1.21 through at least 1.23 name it
+// .data.rel.ro.gopclntab (measured: plain and cgo builds alike); newer
+// toolchains and every other build mode name it .gopclntab.
+func pclntab(f *elf.File) *elf.Section {
+	for _, name := range []string{".gopclntab", ".data.rel.ro.gopclntab"} {
+		// A compressed section has no ReaderAt (debug/elf), and findFunc
+		// reads at offsets; Go never compresses its pclntab.
+		if s := f.Section(name); s != nil && s.Type != elf.SHT_NOBITS && s.ReaderAt != nil {
+			return s
+		}
+	}
+	return nil
+}
+
+// Bounds on what findFunc allocates, so a malformed executable cannot make
+// nodemon allocate what its header claims. The largest Go binaries measured
+// (argocd, kyverno, trivy: about 250 MiB each, 220k functions) carry 18 MiB
+// of function names and a 1.7 MiB function table.
+const (
+	maxFuncnameBytes = 64 << 20
+	maxFuncs         = 1 << 21
+)
 
 // funcInfo is what findFunc learns from pclntab.
 type funcInfo struct {
@@ -134,8 +158,15 @@ func findFunc(pcln *elf.Section, name string) (funcInfo, error) {
 	}
 	word := func(i int) uint64 { return binary.LittleEndian.Uint64(hdr[8+8*i:]) }
 	nfunc, funcnameOff, cuOff, pclnOff := word(0), word(3), word(4), word(7)
-	if nfunc == 0 || nfunc > 1<<24 || funcnameOff >= cuOff || cuOff > pcln.Size || pclnOff >= pcln.Size {
+	if nfunc == 0 || nfunc > maxFuncs || funcnameOff >= cuOff || cuOff > pcln.Size || cuOff-funcnameOff > maxFuncnameBytes ||
+		pclnOff >= pcln.Size || (nfunc+1)*8 > pcln.Size-pclnOff {
 		return funcInfo{}, fmt.Errorf("%w: pclntab header out of range", ErrLayout)
+	}
+	// The section header's size is the file's claim too: check the file
+	// really extends that far before trusting offsets within it.
+	var last [1]byte
+	if _, err := sr.ReadAt(last[:], int64(pcln.Size)-1); err != nil { //nolint:gosec // section sizes fit int64
+		return funcInfo{}, fmt.Errorf("%w: pclntab extends past the file: %w", ErrLayout, err)
 	}
 
 	names := make([]byte, cuOff-funcnameOff)
@@ -208,11 +239,15 @@ func indexName(names []byte, name string) (uint32, bool) {
 // position-independent executable that word is filled in by a dynamic
 // relocation, so its link-time value is the relocation's addend.
 func findRuntimeText(f *elf.File, pcHeader uint64, fn funcInfo) (uint64, error) {
-	img, err := newImage(f)
+	img := newImage(f)
+	candidates, err := img.wordsEqual(pcHeader)
 	if err != nil {
 		return 0, err
 	}
-	for _, md := range img.wordsEqual(pcHeader) {
+	if err := img.loadRelocs(candidates, mdWords*8); err != nil {
+		return 0, err
+	}
+	for _, md := range candidates {
 		var w [mdWords]uint64
 		ok := true
 		for i := range w {
@@ -235,15 +270,24 @@ func findRuntimeText(f *elf.File, pcHeader uint64, fn funcInfo) (uint64, error) 
 	return 0, fmt.Errorf("%w: runtime.firstmoduledata not found", ErrLayout)
 }
 
+// maxCandidates bounds the data words findRuntimeText checks as
+// runtime.firstmoduledata. A real binary has one or two words holding the
+// pcHeader address; a file with more is not trusted.
+const maxCandidates = 64
+
 // image reads the link-time value of 8-byte words in an executable's loaded
 // data, applying R_*_RELATIVE relocations for position-independent ones.
+// Relocation sections are streamed, never held: a large PIE carries millions
+// of entries, and only the few covering the words read are kept.
 type image struct {
-	f     *elf.File
-	segs  []*elf.Prog
-	reloc map[uint64]uint64 // address -> addend, RELATIVE relocations only
+	f         *elf.File
+	segs      []*elf.Prog
+	relocSecs []*elf.Section
+	relative  uint32
+	reloc     map[uint64]uint64 // address -> addend, for the words loadRelocs covers
 }
 
-func newImage(f *elf.File) (*image, error) {
+func newImage(f *elf.File) *image {
 	img := &image{f: f}
 	// runtime.firstmoduledata is in .noptrdata, in the writable segment.
 	for _, p := range f.Progs {
@@ -252,25 +296,51 @@ func newImage(f *elf.File) (*image, error) {
 		}
 	}
 	if f.Type != elf.ET_DYN {
-		return img, nil
+		return img
 	}
-	img.reloc = map[uint64]uint64{}
-	relative := map[elf.Machine]uint32{elf.EM_X86_64: uint32(elf.R_X86_64_RELATIVE), elf.EM_AARCH64: uint32(elf.R_AARCH64_RELATIVE)}[f.Machine]
+	img.relative = map[elf.Machine]uint32{elf.EM_X86_64: uint32(elf.R_X86_64_RELATIVE), elf.EM_AARCH64: uint32(elf.R_AARCH64_RELATIVE)}[f.Machine]
 	for _, s := range f.Sections {
-		if s.Type != elf.SHT_RELA { //nolint:misspell // the ELF section type
-			continue
+		if s.Type == elf.SHT_RELA { //nolint:misspell // the ELF section type
+			img.relocSecs = append(img.relocSecs, s)
 		}
-		b, err := s.Data()
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", ErrLayout, s.Name, err)
-		}
-		for ; len(b) >= 24; b = b[24:] {
-			if uint32(binary.LittleEndian.Uint64(b[8:])) == relative {
-				img.reloc[binary.LittleEndian.Uint64(b[0:])] = binary.LittleEndian.Uint64(b[16:])
+	}
+	return img
+}
+
+// relocs calls fn with the address and addend of every RELATIVE relocation.
+func (img *image) relocs(fn func(addr, addend uint64)) error {
+	var e [24]byte
+	for _, s := range img.relocSecs {
+		r := bufio.NewReaderSize(s.Open(), 64<<10)
+		for {
+			if _, err := io.ReadFull(r, e[:]); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					break
+				}
+				return fmt.Errorf("%w: %s: %w", ErrLayout, s.Name, err)
+			}
+			if uint32(binary.LittleEndian.Uint64(e[8:])) == img.relative {
+				fn(binary.LittleEndian.Uint64(e[0:]), binary.LittleEndian.Uint64(e[16:]))
 			}
 		}
 	}
-	return img, nil
+	return nil
+}
+
+// loadRelocs keeps the relocations of the n bytes from each of starts.
+func (img *image) loadRelocs(starts []uint64, n uint64) error {
+	img.reloc = map[uint64]uint64{}
+	if len(img.relocSecs) == 0 {
+		return nil
+	}
+	return img.relocs(func(addr, addend uint64) {
+		for _, s := range starts {
+			if addr >= s && addr < s+n {
+				img.reloc[addr] = addend
+				return
+			}
+		}
+	})
 }
 
 func (img *image) word(va uint64) (uint64, bool) {
@@ -289,20 +359,24 @@ func (img *image) word(va uint64) (uint64, bool) {
 	return 0, false
 }
 
-// wordsEqual returns the 8-aligned data addresses whose link-time value is v.
-func (img *image) wordsEqual(v uint64) []uint64 {
+// wordsEqual returns the 8-aligned data addresses whose link-time value is v,
+// at most maxCandidates of them.
+func (img *image) wordsEqual(v uint64) ([]uint64, error) {
 	var out []uint64
-	for addr, addend := range img.reloc {
-		if addend == v {
+	tooMany := fmt.Errorf("%w: more than %d words hold the pclntab address", ErrLayout, maxCandidates)
+	if err := img.relocs(func(addr, addend uint64) {
+		if addend == v && len(out) <= maxCandidates {
 			out = append(out, addr)
 		}
+	}); err != nil {
+		return nil, err
 	}
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], v)
 	for _, p := range img.segs {
 		r := bufio.NewReaderSize(p.Open(), 64<<10)
 		chunk := make([]byte, 8)
-		for off := uint64(0); off+8 <= p.Filesz; off += 8 {
+		for off := uint64(0); off+8 <= p.Filesz && len(out) <= maxCandidates; off += 8 {
 			if _, err := io.ReadFull(r, chunk); err != nil {
 				break
 			}
@@ -311,7 +385,10 @@ func (img *image) wordsEqual(v uint64) []uint64 {
 			}
 		}
 	}
-	return out
+	if len(out) > maxCandidates {
+		return nil, tooMany
+	}
+	return out, nil
 }
 
 // Function entry prologues of resetLive, the goroutine stack-bound check,

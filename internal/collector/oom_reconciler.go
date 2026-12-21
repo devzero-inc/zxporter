@@ -172,8 +172,21 @@ func (r *OOMReconciler) sweepNamespace(ctx context.Context, namespace string) er
 // kills and publishes each the operator can answer to the MPA stream, unless
 // it has been published already.
 func (r *OOMReconciler) checkPodForOOM(ctx context.Context, pod *corev1.Pod) {
+	now := time.Now()
 	for _, kill := range podOOMKills(pod) {
 		if !kill.sizable {
+			continue
+		}
+		if isStaleFinalKill(kill, now, false) {
+			key := oomSeenKey{
+				namespace: pod.Namespace, podName: pod.Name, containerName: kill.status.Name, killID: oomKillID(kill),
+			}
+			// Claimed so later sweeps skip it without logging it again.
+			if r.claim(key) {
+				r.logger.V(1).Info("OOM reconciler: not publishing a final OOM kill that finished too long ago",
+					"namespace", pod.Namespace, "pod", pod.Name, "container", kill.status.Name,
+					"finishedAt", kill.terminated.FinishedAt.Time, "maxAge", oomFinalKillMaxAge)
+			}
 			continue
 		}
 		r.publishOnce(ctx, pod, kill.status, oomKillID(kill),

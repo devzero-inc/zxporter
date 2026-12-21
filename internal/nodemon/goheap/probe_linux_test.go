@@ -60,7 +60,7 @@ type probeBuild struct {
 // the test's own toolchain stripped, unstripped, as a stripped PIE and as a
 // stripped cgo binary, plus, when GOHEAP_PROBE_TOOLCHAINS lists toolchains
 // (CI sets one per minor in the offsets table), a stripped -trimpath build
-// with each, the way release pipelines ship Go binaries. Those toolchains are
+// and a stripped PIE with each, the way release pipelines ship Go binaries. Those toolchains are
 // downloaded by GOTOOLCHAIN, so the list is opt-in.
 func probeBuilds() []probeBuild {
 	const stripped = "-s -w"
@@ -71,7 +71,11 @@ func probeBuilds() []probeBuild {
 		{name: "local/cgo-stripped", toolchain: "local", ldflags: stripped, buildmode: "exe", cgo: true},
 	}
 	for _, tc := range strings.Fields(os.Getenv("GOHEAP_PROBE_TOOLCHAINS")) {
-		builds = append(builds, probeBuild{name: tc + "/stripped", toolchain: tc, ldflags: stripped, buildmode: "exe"})
+		builds = append(builds,
+			probeBuild{name: tc + "/stripped", toolchain: tc, ldflags: stripped, buildmode: "exe"},
+			// Before Go 1.24 an internally linked PIE names its pclntab
+			// .data.rel.ro.gopclntab.
+			probeBuild{name: tc + "/pie-stripped", toolchain: tc, ldflags: stripped, buildmode: "pie"})
 	}
 	return builds
 }

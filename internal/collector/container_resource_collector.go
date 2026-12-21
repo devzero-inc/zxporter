@@ -127,6 +127,9 @@ type ContainerResourceCollector struct {
 	// process (or blocks forever, once batchChan is also nil'd out) — see
 	// the identical issue NodeCollector had, fixed in #9411.
 	loopWG sync.WaitGroup
+
+	// gcCycles keeps each container's Go GC count growing across scrapes.
+	gcCycles gcCycleCounter
 }
 
 // NewContainerResourceCollector creates a new collector for container resource metrics
@@ -410,6 +413,7 @@ func (c *ContainerResourceCollector) collectAllContainerResources(ctx context.Co
 	// snapshot carries no runtime data, so these indexes are simply empty.
 	jvmIndex := IndexJVMMetricsByContainer(snapshot.RuntimeMetrics.JVM)
 	runtimeProcessIndex := IndexRuntimeProcessMetricsByContainer(snapshot.RuntimeMetrics.Runtimes)
+	c.gcCycles.apply(snapshot.RuntimeMetrics.Runtimes, runtimeProcessIndex)
 
 	// Pods nodemon reported metrics for but that aren't in podByKey. This is
 	// an expected race, not a failure: nodemon's /v2/container/metrics cache
