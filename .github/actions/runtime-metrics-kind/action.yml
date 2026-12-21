@@ -177,6 +177,7 @@ runs:
         for d in python-app ruby-app go-app dotnet-app deno-app bun-app rust-app c-app cpp-app; do
           kubectl -n runtime-spike rollout status deploy/$d --timeout=600s
         done
+        kubectl -n go-heap-spike rollout status deploy/go-heap-app --timeout=600s
 
     - name: Validate runtime metrics output (baseline, all runtimes)
       shell: bash
@@ -519,6 +520,77 @@ runs:
         PY
 
         kubectl -n devzero-system delete pod/py-assert --ignore-not-found=true
+
+    - name: Validate the Go heap probe attaches (chart capabilities)
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        # The chart's default root mode grants BPF/PERFMON/SYS_ADMIN/SYS_RESOURCE
+        # under the RuntimeDefault seccomp profile. This checks that set is
+        # enough for nodemon to load the probe and attach it to the node's Go
+        # executables (go-heap-app among them) on a real x86-64 kernel.
+        #
+        # It cannot check go_heap values here: the kind node is a container,
+        # so nodemon's hostPID view is not the host's initial pid namespace the
+        # probe keys records by, and nodemon says so at start. The next step
+        # checks the values on the runner instead.
+        echo "node arch: $(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}') kernel: $(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.kernelVersion}')"
+        logs=""
+        for _ in $(seq 1 18); do
+          logs=$(kubectl -n devzero-system logs ds/zxporter-nodemon)
+          status=$(grep '"Go heap probe status"' <<<"$logs" | tail -1 || true)
+          if grep -Eq '"attachedExecutables":[1-9]' <<<"$status"; then
+            break
+          fi
+          sleep 10
+        done
+        grep -i "go heap probe" <<<"$logs" || true
+        if ! grep -q '"Go heap probe enabled"' <<<"$logs"; then
+          echo "::error::nodemon did not load the Go heap probe"; exit 1
+        fi
+        if ! grep -Eq '"attachedExecutables":[1-9]' <<<"$status"; then
+          echo "::error::the Go heap probe attached to no executable: $status"; exit 1
+        fi
+        if grep -q '"attach":' <<<"$status"; then
+          echo "::error::the Go heap probe failed to attach to some executables: $status"; exit 1
+        fi
+        if ! grep -q 'Go heap probe cannot match its records' <<<"$logs"; then
+          echo "::error::nodemon did not report the kind node's nested pid namespace"; exit 1
+        fi
+        echo "OK: $status"
+
+    - name: Validate Go heap values on the runner (amd64 kernel)
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        # The real probe on real Go processes, in the Docker host's pid
+        # namespace and with exactly the chart's capability set, under
+        # Docker's default seccomp profile: GC cycles, a live heap within the
+        # churn program's bounds, and the GOMEMLIMIT/GOGC read from its runtime.
+        # It builds that program stripped, unstripped, as PIE and with cgo,
+        # and stripped with the newest patch of every Go minor the offsets
+        # table covers, read from the table so the two cannot drift.
+        # -v and the SKIP check: the test skips without the privileges, and
+        # a skip must not pass here.
+        # The step's own shell may run in a container; --pid=host gives the
+        # test the Docker host's namespace, and the test skips (failing this
+        # step) if that is not the initial one either.
+        set -o pipefail
+        go_version=$(go env GOVERSION | sed 's/^go//')
+        toolchains=$(grep -o 'go1\.[0-9]*\.[0-9]*/amd64' internal/nodemon/goheap/offsets_table.go \
+          | sed 's#/amd64##' | awk -F. '{v[$1"."$2]=$0} END {for (k in v) print v[k]}' | sort -V | xargs)
+        echo "Go toolchains: $toolchains"
+        docker run --rm --pid=host \
+          --cap-drop ALL --cap-add SYS_PTRACE --cap-add BPF --cap-add PERFMON \
+          --cap-add SYS_ADMIN --cap-add SYS_RESOURCE --cap-add DAC_OVERRIDE \
+          -v goheap-gomod:/go/pkg/mod -v "$PWD":/src:ro -w /src \
+          -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false -e "GOHEAP_PROBE_TOOLCHAINS=$toolchains" \
+          "golang:${go_version}" \
+          go test -v -count=1 -run 'TestNew_MeasuresAGoProcessUnderTheProbe' ./internal/nodemon/goheap/ \
+          | tee /tmp/goheap-probe-test.log
+        if grep -q -- '--- SKIP' /tmp/goheap-probe-test.log; then
+          echo "::error::the Go heap probe test skipped"; exit 1
+        fi
 
     - name: Mutate workloads (simulate MPA changes)
       shell: bash

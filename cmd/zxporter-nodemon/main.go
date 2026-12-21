@@ -20,6 +20,7 @@ import (
 
 	"github.com/devzero-inc/zxporter/internal/health"
 	"github.com/devzero-inc/zxporter/internal/nodemon"
+	"github.com/devzero-inc/zxporter/internal/nodemon/goheap"
 	"github.com/devzero-inc/zxporter/internal/version"
 	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
@@ -196,6 +197,24 @@ func main() {
 		logger.Info("JVM metrics collection enabled")
 
 		runtimeCollector := nodemon.NewRuntimeCollector(cfg.NodeName, podContainerIndex, logger)
+		// The Go heap probe needs CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN, which
+		// the chart grants in runtime metrics' root mode. Without them (runAsRoot=false), or on
+		// a kernel that cannot run it, nodemon carries on exactly as before:
+		// Go entries simply carry no go_heap.
+		if tracker, err := goheap.New(); err != nil {
+			logger.Info("Go heap probe unavailable; Go heap metrics disabled", "reason", err.Error())
+		} else {
+			// Never closed: the probes are fds, released when nodemon
+			// exits, and closing them under a running cycle would race it.
+			runtimeCollector.SetGoHeapTracker(tracker)
+			logger.Info("Go heap probe enabled")
+			if !goheap.InHostPIDNamespace("/proc") {
+				// kind, k3d: the node is a container, so nodemon's pids are
+				// not the host's ones the probe records.
+				logger.Info("Go heap probe cannot match its records to processes; Go entries will carry no go_heap",
+					"reason", "nodemon is not in the host's initial pid namespace")
+			}
+		}
 		runtimeMetricsHandler = nodemon.NewRuntimeMetricsHandler(runtimeCollector, logger, scanHandlerTimeout)
 		runtimeSnapshotSource = runtimeCollector
 		go runtimeCollector.StartCollectionLoop(collectionCtx, 30*time.Second)

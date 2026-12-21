@@ -28,7 +28,21 @@ type NodemonRuntimeProcessMetrics struct {
 	// could read the process's environ, nil when that is unknown.
 	GoEnv *RuntimeGoEnv `json:"go_env,omitempty"`
 
+	// GoHeap mirrors nodemon's goheap.GoHeap: set only for runtime "go" when
+	// nodemon's eBPF Go heap probe is enabled and has seen a GC cycle of the
+	// process, nil when that is unknown.
+	GoHeap *NodemonGoHeap `json:"go_heap,omitempty"`
+
 	Timestamp time.Time `json:"timestamp"`
+}
+
+// NodemonGoHeap is a Go process's heap as nodemon's eBPF probe on the Go GC
+// measured it, in nodemon's response shape.
+type NodemonGoHeap struct {
+	GCCyclesTotal    uint64  `json:"gc_cycles_total"`
+	LiveHeapMaxBytes *uint64 `json:"live_heap_max_bytes,omitempty"`
+	MemoryLimitBytes int64   `json:"memory_limit_bytes"`
+	GCPercent        int32   `json:"gc_percent"`
 }
 
 // RuntimeGoEnv is the GOMEMLIMIT / GOGC a Go process started with, read by
@@ -57,12 +71,16 @@ func IndexRuntimeProcessMetricsByContainer(metrics []NodemonRuntimeProcessMetric
 		// entry with a resolved version: /proc walk order is arbitrary, and a
 		// container can host e.g. a versionless wrapper process alongside the
 		// real, resolvable worker.
+		// Prefer, too, an entry carrying a Go heap measurement (which implies
+		// a resolved version: the probe needs one), so a container whose Go
+		// wrapper runs a Go worker reports the worker's heap whatever the
+		// walk order. Of two measured processes keep the larger live heap.
 		replaced := false
 		duplicate := false
 		for i, existing := range index[key] {
 			if existing.Runtime == m.Runtime {
 				duplicate = true
-				if existing.Version == "" && m.Version != "" {
+				if (existing.Version == "" && m.Version != "") || preferGoHeap(m.GoHeap, existing.GoHeap) {
 					index[key][i] = m
 					replaced = true
 				}
@@ -76,6 +94,24 @@ func IndexRuntimeProcessMetricsByContainer(metrics []NodemonRuntimeProcessMetric
 	return index
 }
 
+// preferGoHeap reports whether candidate is a better Go heap measurement for a
+// container than current: any measurement over none, else the larger live
+// heap in the interval.
+func preferGoHeap(candidate, current *NodemonGoHeap) bool {
+	switch {
+	case candidate == nil:
+		return false
+	case current == nil:
+		return true
+	case candidate.LiveHeapMaxBytes == nil:
+		return false
+	case current.LiveHeapMaxBytes == nil:
+		return true
+	default:
+		return *candidate.LiveHeapMaxBytes > *current.LiveHeapMaxBytes
+	}
+}
+
 // ContainerRuntimeProcess is the per-runtime detection attached to
 // ContainerMetricsSnapshot.RuntimeProcesses.
 type ContainerRuntimeProcess struct {
@@ -87,6 +123,24 @@ type ContainerRuntimeProcess struct {
 	// runtime is not Go), and an empty object when it could and neither
 	// variable is set.
 	GoEnv *RuntimeGoEnv `json:"goEnv,omitempty"`
+	// GoHeap is absent when the Go heap probe has no measurement for the
+	// container (probe disabled, unsupported Go version, no GC seen yet).
+	GoHeap *RuntimeGoHeap `json:"goHeap,omitempty"`
+}
+
+// RuntimeGoHeap is a Go process's heap as measured by nodemon's eBPF probe on
+// the Go GC, in the snapshot sent to dakr.
+type RuntimeGoHeap struct {
+	// GCCyclesTotal counts GC cycles since the probe attached; cumulative.
+	GCCyclesTotal uint64 `json:"gcCyclesTotal"`
+	// LiveHeapMaxBytes is the largest live heap a GC cycle marked in nodemon's
+	// last 30s interval; absent when no cycle ran in it.
+	LiveHeapMaxBytes *uint64 `json:"liveHeapMaxBytes,omitempty"`
+	// MemoryLimitBytes is the effective GOMEMLIMIT (math.MaxInt64 = none),
+	// including a limit set in code.
+	MemoryLimitBytes int64 `json:"memoryLimitBytes"`
+	// GCPercent is the effective GOGC; negative means off.
+	GCPercent int32 `json:"gcPercent"`
 }
 
 // RuntimeProcessesFromNodemon converts the generic-runtime metric entries for a
@@ -100,7 +154,20 @@ func RuntimeProcessesFromNodemon(metrics []NodemonRuntimeProcessMetrics) []Conta
 			VersionSource: m.VersionSource,
 			RawCmdline:    m.RawCmdline,
 			GoEnv:         m.GoEnv,
+			GoHeap:        runtimeGoHeapFromNodemon(m.GoHeap),
 		})
 	}
 	return out
+}
+
+func runtimeGoHeapFromNodemon(h *NodemonGoHeap) *RuntimeGoHeap {
+	if h == nil {
+		return nil
+	}
+	return &RuntimeGoHeap{
+		GCCyclesTotal:    h.GCCyclesTotal,
+		LiveHeapMaxBytes: h.LiveHeapMaxBytes,
+		MemoryLimitBytes: h.MemoryLimitBytes,
+		GCPercent:        h.GCPercent,
+	}
 }

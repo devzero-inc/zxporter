@@ -334,6 +334,20 @@ spec:
             capabilities:
               add:
                 - SYS_PTRACE
+                {{- /* The eBPF uprobe on the Go GC that measures Go processes'
+                       live heap (the Go analogue of JVM hsperfdata): BPF and
+                       PERFMON (kernel 5.8+) load the program, SYS_ADMIN is
+                       what the kernel checks to attach the uprobe (refused
+                       with BPF and PERFMON alone on 6.8 and 7.1, whatever the
+                       seccomp profile), and SYS_RESOURCE raises the memlock
+                       rlimit on kernels before 5.11. The container keeps its
+                       RuntimeDefault seccomp profile and is not privileged.
+                       Where the probe cannot load, nodemon logs it once and
+                       reports no go_heap. */}}
+                - BPF
+                - PERFMON
+                - SYS_ADMIN
+                - SYS_RESOURCE
             # Bottlerocket (SELinux enforcing) gives each container a unique MCS
             # category pair, which denies reading other containers' files via
             # /proc/<pid>/root (JVM hsperfdata, runtime binaries). Granting the

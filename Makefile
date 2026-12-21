@@ -801,6 +801,25 @@ install-buf: ## Install buf if missing or too old for the v2 configs
 		echo "$(BUF_BINARY_NAME) $$have is already installed."; \
 	fi
 
+# BPF_CLANG is a clang with the BPF target: Homebrew's llvm on macOS (Apple's
+# clang has no BPF backend), the distro clang on Linux.
+BPF_CLANG ?= $(shell test -x /opt/homebrew/opt/llvm/bin/clang && echo /opt/homebrew/opt/llvm/bin/clang || echo clang)
+
+.PHONY: generate-goheap-bpf
+generate-goheap-bpf: ## Regenerate nodemon's Go heap BPF objects (internal/nodemon/goheap) from c/goheap.c
+	cd internal/nodemon/goheap && go run github.com/cilium/ebpf/cmd/bpf2go -go-package goheap -no-strip -cc $(BPF_CLANG) \
+		-target amd64,arm64 -type heap_stats goheap c/goheap.c
+
+# GOHEAP_GO_TOOLCHAINS are the releases offsets.go's table is generated from:
+# the first and last patch of every supported minor, so a layout change within
+# a minor fails generation. Add the new minor's releases when Go ships one.
+GOHEAP_GO_TOOLCHAINS ?= go1.21.0 go1.21.13 go1.22.0 go1.22.12 go1.23.0 go1.23.12 go1.24.0 go1.24.13 \
+	go1.25.0 go1.25.14 go1.26.0 go1.26.12 go1.27.0 go1.27.5
+
+.PHONY: generate-goheap-offsets
+generate-goheap-offsets: ## Regenerate the Go heap probe's per-Go-minor struct offsets from DWARF (downloads toolchains)
+	go run ./internal/nodemon/goheap/offsetsgen -o internal/nodemon/goheap/offsets_table.go $(GOHEAP_GO_TOOLCHAINS)
+
 .PHONY: generate-proto
 generate-proto: copy-dakr-gen generate-mpa-proto ## Refresh gen/api/v1: copy dakr's bindings, generate mpa.proto
 

@@ -5,11 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/devzero-inc/zxporter/internal/nodemon/goheap"
 )
 
 // RuntimeMetrics bundles the process-introspection metrics collected in a single
@@ -85,6 +90,23 @@ type RuntimeCollector struct {
 	// concurrently. Production code always uses the real functions.
 	buildJVM     func(ctx context.Context, procs []JavaProcess, index *PodContainerIndex, nodeName string, log logr.Logger) ([]JVMMetric, error)
 	buildRuntime func(ctx context.Context, procs []RuntimeProcess, index *PodContainerIndex, nodeName string, cache map[string]versionResolveInfo, log logr.Logger) ([]RuntimeProcessMetric, map[string]versionResolveInfo, error)
+
+	// goHeap measures Go processes' heap with the eBPF probe; nil when the
+	// probe is disabled or could not load. Only collect touches it.
+	goHeap          goHeapTracker
+	goHeapLastStats goheap.Stats
+}
+
+// goHeapTracker is the part of *goheap.Tracker the collector uses.
+type goHeapTracker interface {
+	Update(procs []goheap.Process, complete bool) map[int]goheap.GoHeap
+	Stats() goheap.Stats
+}
+
+// SetGoHeapTracker enables Go heap measurement. Call before
+// StartCollectionLoop.
+func (c *RuntimeCollector) SetGoHeapTracker(t *goheap.Tracker) {
+	c.goHeap = t
 }
 
 // NewRuntimeCollector creates a RuntimeCollector. index must already be started
@@ -155,6 +177,11 @@ func cloneRuntimeProcessMetrics(metrics []RuntimeProcessMetric) []RuntimeProcess
 	cloned := slices.Clone(metrics)
 	for i := range cloned {
 		cloned[i].GoEnv = cloneValuePointer(metrics[i].GoEnv)
+		if h := metrics[i].GoHeap; h != nil {
+			heap := *h
+			heap.LiveHeapMaxBytes = cloneValuePointer(h.LiveHeapMaxBytes)
+			cloned[i].GoHeap = &heap
+		}
 	}
 	return cloned
 }
@@ -288,6 +315,10 @@ func (c *RuntimeCollector) collect(ctx context.Context) (RuntimeMetrics, error) 
 		maps.Copy(c.versionCache, newCache)
 	}
 
+	if c.goHeap != nil {
+		c.applyGoHeap(runtimeMetrics, runtimeErr == nil)
+	}
+
 	return RuntimeMetrics{JVM: jvmMetrics, Runtimes: runtimeMetrics},
 		errors.Join(jvmErr, runtimeErr)
 }
@@ -360,4 +391,36 @@ func buildRuntimeProcessMetrics(
 	}
 
 	return metrics, newCache, nil
+}
+
+// applyGoHeap reads the Go heap probe once per cycle and attaches its
+// measurements to the cycle's Go entries. complete is false for a cycle cut
+// short, whose metrics do not list every Go process.
+func (c *RuntimeCollector) applyGoHeap(metrics []RuntimeProcessMetric, complete bool) {
+	var procs []goheap.Process
+	for _, m := range metrics {
+		if m.Runtime == runtimeNameGo {
+			procs = append(procs, goheap.Process{
+				Pid: m.PidHost,
+				Exe: filepath.Join(c.procRoot, strconv.Itoa(m.PidHost), "exe"),
+			})
+		}
+	}
+	heaps := c.goHeap.Update(procs, complete)
+	for i := range metrics {
+		if h, ok := heaps[metrics[i].PidHost]; ok && metrics[i].Runtime == runtimeNameGo {
+			metrics[i].GoHeap = &h
+		}
+	}
+
+	// The tracker counts per executable, so this logs when something new is
+	// attached or skipped, not every cycle.
+	if stats := c.goHeap.Stats(); !reflect.DeepEqual(stats, c.goHeapLastStats) {
+		c.goHeapLastStats = stats
+		c.log.Info("Go heap probe status",
+			"attachedExecutables", stats.Attached,
+			"skippedExecutables", stats.Skipped,
+			"drainErrors", stats.DrainErrors,
+			"lastSkipError", stats.LastSkipError)
+	}
 }

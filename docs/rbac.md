@@ -117,6 +117,7 @@ host network and opens no host port, but by default:
 |---|---|---|---|
 | `hostPID` | find each container's runtime process | `runtimeMetrics.enabled=false` | JVM heap, runtime detection |
 | UID 0 + `SYS_PTRACE` + SELinux level `s0:c0.c1023` | read other containers' `/proc/<pid>/{root,environ,exe}` | `runtimeMetrics.runAsRoot=false` (keeps `hostPID`) or `runtimeMetrics.enabled=false` | JVM heap, version sources needing those files |
+| `BPF`, `PERFMON`, `SYS_ADMIN`, `SYS_RESOURCE` (same root mode; seccomp stays RuntimeDefault) | load and attach the eBPF uprobe on the Go GC; the kernel refuses the uprobe without `SYS_ADMIN` | `runtimeMetrics.runAsRoot=false` or `runtimeMetrics.enabled=false` | Go live heap and effective `GOMEMLIMIT`/`GOGC` (`go_heap`) |
 | `/sys/fs/cgroup` read-only | CFS throttling, `memory.events`, PSI | `cgroupMetrics.enabled=false` | those signals (needs no root) |
 | GPU nodes: `dcgm-exporter` privileged, root, `SYS_ADMIN`, `/var/lib/kubelet/pod-resources` ro (GKE also `/home/kubernetes/bin/nvidia`) | GPU metrics, GPU-to-pod mapping | `dcgmExporter.enabled=false` (removes the GPU DaemonSets) | GPU metrics |
 
