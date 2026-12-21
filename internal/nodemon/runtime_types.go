@@ -1,6 +1,10 @@
 package nodemon
 
-import "time"
+import (
+	"time"
+
+	"github.com/devzero-inc/zxporter/internal/nodemon/goheap"
+)
 
 // RuntimeProcessMetric holds per-container detection for the generic runtimes
 // (.NET, Go, GraalVM native-image, Python, Ruby, Deno, Bun) — everything beyond
@@ -37,6 +41,12 @@ type RuntimeProcessMetric struct {
 	// GoEnv is the GOMEMLIMIT / GOGC the process started with, set only for
 	// runtime "go" when its environ is readable; nil means unknown (see GoEnv).
 	GoEnv *GoEnv `json:"go_env,omitempty"`
+
+	// GoHeap is the live heap, effective GOMEMLIMIT and GOGC measured by the
+	// eBPF probe on the Go GC (see package goheap). Set only for runtime "go"
+	// when the probe is enabled, attached to the process's executable, and has
+	// seen at least one GC cycle; nil means unknown.
+	GoHeap *goheap.GoHeap `json:"go_heap,omitempty"`
 
 	Timestamp time.Time `json:"timestamp"`
 }

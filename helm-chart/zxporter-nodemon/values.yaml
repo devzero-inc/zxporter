@@ -42,7 +42,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.10"
+  tag: "v0.3.11"
 nodemon:
   # nodemon.affinity -- optional pod affinity/anti-affinity. Leave empty so nodemon schedules on
   # EVERY node (it is the sole source of node/container metrics). Only set this if you intentionally
@@ -103,6 +103,15 @@ nodemon:
 # -Xms, MaxRAMPercentage) from the command line. Lost: JVM heap metrics,
 # env/binary version sources, and Go/Rust/GraalVM/.NET-apphost detection, all
 # of which read other users' /proc/<pid>/{environ,exe,root}.
+#
+# With runAsRoot, nodemon also measures each Go process's live heap, effective
+# GOMEMLIMIT and GOGC with an eBPF uprobe on the Go GC (one probe hit per GC
+# cycle), the Go analogue of the JVM heap read from hsperfdata. That adds the
+# BPF, PERFMON, SYS_ADMIN and SYS_RESOURCE capabilities (kernel 5.8+; the
+# kernel checks SYS_ADMIN to attach the uprobe), with the RuntimeDefault seccomp
+# profile kept. Where the probe cannot load, nodemon logs it once and reports no
+# Go heap. See
+# docs/runtime-metrics.md.
 runtimeMetrics: {}
 #  enabled: true
 #  runAsRoot: true

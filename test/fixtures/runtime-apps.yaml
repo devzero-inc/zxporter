@@ -184,3 +184,31 @@ spec:
         - name: app
           image: envoyproxy/envoy:v1.32-latest
           command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]
+---
+# Go heap probe (#13263): caddy 2.10.2 is built with go1.25.0, a version in the
+# goheap offsets table, so it is one executable nodemon's eBPF uprobe must
+# attach to; the pinned tag keeps an upstream Go bump from changing that. The
+# kind node cannot report its go_heap (nested pid namespace, see the action's
+# Go heap steps), so the values are checked on the runner. Its own namespace
+# keeps it out of the runtime-spike assertions.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: go-heap-spike
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: go-heap-app
+  namespace: go-heap-spike
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: go-heap-app}
+  template:
+    metadata:
+      labels: {app: go-heap-app}
+    spec:
+      containers:
+        - name: app
+          image: caddy:2.10.2

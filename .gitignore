@@ -35,6 +35,7 @@ config/**/charts
 /zxporter-nodemon
 *.o
 !internal/networkmonitor/ebpf/*.o
+!internal/nodemon/goheap/*.o
 
 # test samples
 verification/metrics-*.json

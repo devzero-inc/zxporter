@@ -92,6 +92,60 @@ an optional `B`/`KiB`/`MiB`/`GiB`/`TiB` suffix, or `off`; `GOGC`: an int32 or
 `off`); anything else counts as unset, which is how Go itself treats a malformed
 `GOGC`.
 
+### Go heap (`go_heap`, eBPF probe)
+
+In the root mode of `runtimeMetrics` (the default: the chart adds the `BPF`,
+`PERFMON`, `SYS_ADMIN` and `SYS_RESOURCE` capabilities there, and keeps the
+RuntimeDefault seccomp profile; the probe needs kernel 5.8+),
+`"go"` entries also carry what the Go GC itself measured:
+
+```json
+"go_heap": {
+  "gc_cycles_total": 412,
+  "live_heap_max_bytes": 52428800,
+  "memory_limit_bytes": 1887436800,
+  "gc_percent": 100
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `live_heap_max_bytes` | Largest live heap a GC cycle marked during nodemon's last 30 s collection interval: `/gc/heap/live:bytes` in `runtime/metrics` terms (objects allocated during the mark count as live, as in Go). Absent when no cycle ran in the interval. |
+| `memory_limit_bytes` | Effective `GOMEMLIMIT` at the last cycle, however it was set: environment, `debug.SetMemoryLimit`, automemlimit. `9223372036854775807` means no limit. |
+| `gc_percent` | Effective `GOGC` at the last cycle; negative means off. |
+| `gc_cycles_total` | GC cycles seen since the probe attached; cumulative, so a reader polling at its own cadence still gets the rate. |
+
+How: nodemon places one uprobe per executable file (two containers of one image
+share it) on `runtime.(*gcControllerState).resetLive`, which the GC calls once
+per cycle during mark termination, with the world stopped, as
+`resetLive(&gcController, bytesMarked)`. The BPF program reads `bytesMarked`
+and the receiver from the Go register ABI argument registers, the two fields
+from the receiver at offsets generated per Go minor from DWARF
+(`make generate-goheap-offsets`), and keeps per pid the interval maximum, the
+cycle count and the last limit and GOGC in a pair of BPF maps nodemon flips and
+drains every cycle. The function address comes from the binary's
+`.gopclntab` and `runtime.firstmoduledata`, so stripped (`-s -w`), PIE and
+externally linked (cgo) binaries all work.
+
+`go_heap` is absent, and nothing is guessed, when:
+
+- the probe is disabled, or cannot load (no capabilities, an old kernel, a
+  seccomp profile that blocks `bpf`): nodemon logs it once and otherwise runs
+  as without it;
+- the Go version is not in the offsets table (Go 1.21 through 1.27 today; a new
+  minor needs a regeneration), or the binary does not have the expected shape
+  (symbol missing, unexpected prologue or moduledata, another architecture);
+  nodemon counts these per executable and logs the counts when they change;
+- the process has not completed a GC cycle since the probe attached (the first
+  30 s after nodemon sees it, at least).
+
+Cost: one uprobe hit per GC cycle, inside the mark-termination pause. On arm64
+the BPF program runs in 0.25-0.4 µs and the hit added about 2 µs to the pause;
+no throughput change was measurable on a GC-bound program. The zxporter
+snapshot carries it as `goHeap` (`gcCyclesTotal`, `liveHeapMaxBytes`,
+`memoryLimitBytes`, `gcPercent`); when a container runs several Go processes,
+the one with a measurement, then the larger live heap, is kept.
+
 The zxporter collector attaches these to `ContainerMetricsSnapshot.runtimeProcesses`
 (one entry per detected runtime per container) flowing through the generic
 `ContainerResource` pipeline to the control plane.

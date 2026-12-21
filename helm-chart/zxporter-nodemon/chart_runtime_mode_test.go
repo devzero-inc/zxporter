@@ -8,13 +8,14 @@ import (
 )
 
 // Each runtimeMetrics mode grants the nodemon container exactly its privileges:
-// runAsRoot (the default) runs as root with SYS_PTRACE under hostPID,
+// runAsRoot (the default) runs as root under hostPID with SYS_PTRACE plus the
+// BPF, PERFMON, SYS_ADMIN and SYS_RESOURCE the Go heap probe needs,
 // runAsRoot=false keeps hostPID but uses nodemon.securityContext, and disabled
 // has neither.
 func TestRuntimeMetricsModes(t *testing.T) {
 	const nonRoot = `{"readOnlyRootFilesystem":true,"runAsNonRoot":true}`
-	const root = `{"capabilities":{"add":["SYS_PTRACE"]},"readOnlyRootFilesystem":true,"runAsNonRoot":false,` +
-		`"runAsUser":0,"seLinuxOptions":{"level":"s0:c0.c1023"}}`
+	const root = `{"capabilities":{"add":["SYS_PTRACE","BPF","PERFMON","SYS_ADMIN","SYS_RESOURCE"]},` +
+		`"readOnlyRootFilesystem":true,"runAsNonRoot":false,"runAsUser":0,"seLinuxOptions":{"level":"s0:c0.c1023"}}`
 	for _, tc := range []struct {
 		name            string
 		args            []string
