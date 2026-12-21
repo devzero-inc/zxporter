@@ -208,7 +208,7 @@ func main() {
 			// exits, and closing them under a running cycle would race it.
 			runtimeCollector.SetGoHeapTracker(tracker)
 			logger.Info("Go heap probe enabled")
-			if !goheap.InHostPIDNamespace("/proc") {
+			if !tracker.MatchesRecords() {
 				// kind, k3d: the node is a container, so nodemon's pids are
 				// not the host's ones the probe records.
 				logger.Info("Go heap probe cannot match its records to processes; Go entries will carry no go_heap",

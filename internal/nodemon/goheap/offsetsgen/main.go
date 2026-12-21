@@ -19,9 +19,10 @@
 //
 // Usage, from operators/zxporter (needs network access to fetch toolchains):
 //
-//	go run ./internal/nodemon/goheap/offsetsgen \
-//	    -o internal/nodemon/goheap/offsets_table.go \
-//	    go1.21.0 go1.21.13 go1.22.12 go1.23.12 go1.24.13 go1.25.9 go1.26.4 go1.27.4
+//	make generate-goheap-offsets
+//
+// which passes the Makefile's GOHEAP_GO_TOOLCHAINS, the first and last patch
+// release of every supported minor, the list the committed table was made from.
 package main
 
 import (

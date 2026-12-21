@@ -294,6 +294,13 @@ func (c *RuntimeCollector) collect(ctx context.Context) (RuntimeMetrics, error) 
 	}()
 	wg.Wait()
 
+	// The probe work (stat, resolve, attach a new executable) runs before
+	// the lock below: the snapshot handlers take c.mu to read the cache, and
+	// must keep serving the last result while this cycle is still busy.
+	if c.goHeap != nil {
+		c.applyGoHeap(runtimeMetrics, runtimeErr == nil)
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -313,10 +320,6 @@ func (c *RuntimeCollector) collect(ctx context.Context) (RuntimeMetrics, error) 
 		c.versionCache = newCache
 	} else {
 		maps.Copy(c.versionCache, newCache)
-	}
-
-	if c.goHeap != nil {
-		c.applyGoHeap(runtimeMetrics, runtimeErr == nil)
 	}
 
 	return RuntimeMetrics{JVM: jvmMetrics, Runtimes: runtimeMetrics},

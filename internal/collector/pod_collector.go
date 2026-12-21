@@ -69,6 +69,12 @@ type PodCollector struct {
 	// OOM reconciler for cross-path deduplication. When set, the PodCollector
 	// marks OOMs as seen so the periodic sweep doesn't re-publish them.
 	oomReconciler OOMReconcilerMarker
+
+	// observedKills holds, per pod, the kill ID of each container's OOM kill
+	// the informer has shown, so the delete of a pod reports only a kill no
+	// earlier event carried. Created on first use.
+	observedKills   map[types.UID]map[string]string
+	observedKillsMu sync.Mutex
 }
 
 // NewPodCollector creates a new collector for pod resources
@@ -141,10 +147,7 @@ func (c *PodCollector) Start(ctx context.Context) error {
 			newPod := newObj.(*corev1.Pod)
 			c.handlePodUpdate(oldPod, newPod)
 		},
-		DeleteFunc: func(obj interface{}) {
-			pod := obj.(*corev1.Pod)
-			c.handlePodEvent(pod, EventTypeDelete)
-		},
+		DeleteFunc: c.handlePodDelete,
 	})
 	if err != nil {
 		if c.telemetryLogger != nil {
@@ -221,7 +224,105 @@ func (c *PodCollector) handlePodEvent(pod *corev1.Pod, eventType EventType) {
 	// This ensures lifecycle data is captured even if zxporter restarts.
 	if eventType == EventTypeAdd {
 		c.snapshotStartupLifecycles(pod)
+		c.recordStartupOOMKills(pod)
 	}
+}
+
+// recordStartupOOMKills handles the OOM kills a pod carries when the informer
+// first sees it, typically at startup. A final kill that finished within
+// oomFinalKillMaxAge (one that happened while zxporter was restarting) is
+// sent to the backend once, so its OOM floor counts it; the reconciler sweep
+// delivers it to the operator. Every other kill is not reported, since it may
+// predate a zxporter restart. All of them are recorded, so a later update or
+// delete of the pod does not report them again.
+func (c *PodCollector) recordStartupOOMKills(pod *corev1.Pod) {
+	now := time.Now()
+	for _, kill := range podOOMKills(pod) {
+		if !kill.final || isStaleFinalKill(kill, now, false) {
+			continue
+		}
+		c.logger.Info("Container OOM killed before the pod was first seen",
+			"namespace", pod.Namespace,
+			"pod", pod.Name,
+			"container", kill.status.Name,
+			"initContainer", kill.init,
+			"finishedAt", kill.terminated.FinishedAt.Time)
+		c.emitContainerOOMEvent(pod, kill)
+	}
+	c.observeOOMKills(pod)
+}
+
+// handlePodDelete processes an informer delete: a pod, or the tombstone the
+// informer hands over when it missed the delete itself. A final OOM kill the
+// deleted pod's last state carries that no earlier event of the pod showed
+// (the pod was deleted right after the kill, before an update carrying it
+// arrived) is reported now.
+func (c *PodCollector) handlePodDelete(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || c.isExcluded(pod) {
+		return
+	}
+	c.handlePodEvent(pod, EventTypeDelete)
+	for _, kill := range c.unobservedOOMKills(pod) {
+		// Only a final kill: a lastState kill would be tagged "restart" and
+		// reach the MPA v1 emergency trigger, which never received kills
+		// from a pod's delete.
+		if !kill.final {
+			continue
+		}
+		c.handleOOMKill(pod, kill)
+	}
+	c.observedKillsMu.Lock()
+	delete(c.observedKills, pod.UID)
+	c.observedKillsMu.Unlock()
+}
+
+// oomKillContainerKey names a container in observedKills; an init container
+// may share a regular container's name.
+func oomKillContainerKey(kill containerOOMKill) string {
+	if kill.init {
+		return "init/" + kill.status.Name
+	}
+	return kill.status.Name
+}
+
+// observeOOMKills records the OOM kills the pod's status carries as seen.
+func (c *PodCollector) observeOOMKills(pod *corev1.Pod) {
+	kills := podOOMKills(pod)
+	c.observedKillsMu.Lock()
+	defer c.observedKillsMu.Unlock()
+	if len(kills) == 0 {
+		delete(c.observedKills, pod.UID)
+		return
+	}
+	if c.observedKills == nil {
+		c.observedKills = make(map[types.UID]map[string]string)
+	}
+	seen := make(map[string]string, len(kills))
+	for _, kill := range kills {
+		seen[oomKillContainerKey(kill)] = oomKillID(kill)
+	}
+	c.observedKills[pod.UID] = seen
+}
+
+// unobservedOOMKills returns the OOM kills the pod's status carries that no
+// earlier event of the pod showed.
+func (c *PodCollector) unobservedOOMKills(pod *corev1.Pod) []containerOOMKill {
+	c.observedKillsMu.Lock()
+	seen := c.observedKills[pod.UID]
+	c.observedKillsMu.Unlock()
+	kills := podOOMKills(pod)
+	unobserved := kills[:0]
+	for _, kill := range kills {
+		if id, ok := seen[oomKillContainerKey(kill)]; ok && id == oomKillID(kill) {
+			continue
+		}
+		unobserved = append(unobserved, kill)
+	}
+	return unobserved
 }
 
 // handlePodUpdate processes pod update events with special handling for container status changes
@@ -240,6 +341,7 @@ func (c *PodCollector) handlePodUpdate(oldPod, newPod *corev1.Pod) {
 	for _, kill := range newOOMKills(oldPod, newPod) {
 		c.handleOOMKill(newPod, kill)
 	}
+	c.observeOOMKills(newPod)
 
 	// Track startup lifecycle phase transitions
 	c.trackStartupLifecycle(oldPod, newPod)
@@ -366,6 +468,10 @@ func (c *PodCollector) Stop() error {
 	}
 	// resourceChan is closed by the batcher's defer func.
 
+	c.observedKillsMu.Lock()
+	c.observedKills = nil
+	c.observedKillsMu.Unlock()
+
 	return nil
 }
 
@@ -442,8 +548,17 @@ func getContainerResources(pod *corev1.Pod, containerName string) (requestBytes,
 // handleOOMKill reports one OOM kill: to telemetry, to the backend as a
 // structured event, and to the operator over the MPA stream when it can resize
 // the container.
+//
+// A final kill that finished too long ago is not reported (see
+// oomFinalKillMaxAge).
 func (c *PodCollector) handleOOMKill(pod *corev1.Pod, kill containerOOMKill) {
 	status := kill.status
+	if isStaleFinalKill(kill, time.Now(), true) {
+		c.logger.V(1).Info("Not reporting a final OOM kill that finished too long ago",
+			"namespace", pod.Namespace, "pod", pod.Name, "container", status.Name,
+			"finishedAt", kill.terminated.FinishedAt.Time, "maxAge", oomFinalKillMaxAge)
+		return
+	}
 	c.logger.Info("Container OOM killed",
 		"namespace", pod.Namespace,
 		"pod", pod.Name,
@@ -512,12 +627,25 @@ func (c *PodCollector) emitContainerOOMEvent(pod *corev1.Pod, kill containerOOMK
 			"memory_limit_bytes":   limitBytes,
 			"restart_count":        status.RestartCount,
 			"exit_code":            exitCode,
-			"timestamp":            time.Now().Format(time.RFC3339Nano),
+			"detection":            oomDetectionOf(kill),
+			"timestamp":            oomEventTime(kill, time.Now()).Format(time.RFC3339Nano),
 		},
 		Timestamp: time.Now(),
 		EventType: EventTypeAdd,
 		Key:       fmt.Sprintf("oom/%s/%s/%s", pod.Namespace, pod.Name, status.Name),
 	}
+}
+
+// oomEventTime is the time an OOM event is dated with. A final kill is dated
+// by when the container finished, so the same kill reported again (by the
+// next zxporter's startup, after this one already sent it) is the same row
+// the backend stored before, and is counted once. A restart kill keeps the
+// time it was seen, as the MPA v1 emergency trigger has always read it.
+func oomEventTime(kill containerOOMKill, now time.Time) time.Time {
+	if kill.final && !kill.terminated.FinishedAt.IsZero() {
+		return kill.terminated.FinishedAt.Time
+	}
+	return now
 }
 
 // SetMpaPublisher sets the MPA stream publisher for direct OOM event delivery.

@@ -19,11 +19,15 @@ type fakeGoHeapTracker struct {
 	heaps    map[int]goheap.GoHeap
 	procs    []goheap.Process
 	complete []bool
+	during   func() // runs inside Update
 }
 
 func (f *fakeGoHeapTracker) Update(procs []goheap.Process, complete bool) map[int]goheap.GoHeap {
 	f.procs = procs
 	f.complete = append(f.complete, complete)
+	if f.during != nil {
+		f.during()
+	}
 	return f.heaps
 }
 
@@ -122,4 +126,20 @@ func TestRuntimeProcessMetric_GoHeapJSON(t *testing.T) {
 			assert.JSONEq(t, tc.want, string(got))
 		})
 	}
+}
+
+// Attaching to a new executable can take a while; the snapshot handlers keep
+// reading the cache meanwhile instead of waiting on the cycle.
+func TestRuntimeCollector_Collect_RunsTheGoHeapProbeOutsideTheCacheLock(t *testing.T) {
+	c, tracker := collectorWithRuntimes(t, []RuntimeProcessMetric{{Runtime: runtimeNameGo, PidHost: 10}}, nil)
+	readable := false
+	tracker.during = func() {
+		if readable = c.mu.TryRLock(); readable {
+			c.mu.RUnlock()
+		}
+	}
+
+	c.Collect(context.Background())
+
+	assert.True(t, readable, "the cache was locked while the probe ran")
 }

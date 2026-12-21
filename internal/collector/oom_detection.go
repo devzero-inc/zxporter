@@ -9,12 +9,18 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 )
 
 const (
-	kindJob     = "Job"
-	kindCronJob = "CronJob"
+	kindJob        = "Job"
+	kindCronJob    = "CronJob"
+	kindReplicaSet = "ReplicaSet"
+	kindDeployment = "Deployment"
+	kindRollout    = "Rollout"
+
+	argoRolloutsGroup = "argoproj.io"
 )
 
 // containerOOMKill is one OOM kill read from a pod's status.
@@ -37,6 +43,32 @@ type containerOOMKill struct {
 	// never resized, so a reaction to its kill would only spend the rule's
 	// OOM budget.
 	sizable bool
+}
+
+// How an OOM kill was detected, sent as the "detection" field of a
+// container_oom_event so the backend can tell the kinds apart.
+const (
+	// oomDetectionRestart: a regular container's kill read from lastState
+	// after the kubelet restarted it.
+	oomDetectionRestart = "restart"
+	// oomDetectionTerminal: a regular container's kill read from
+	// state.terminated of a container that will not run again.
+	oomDetectionTerminal = "terminal"
+	// oomDetectionInit: a kill of an init container, a native sidecar or a
+	// run-to-completion one.
+	oomDetectionInit = "init"
+)
+
+// oomDetectionOf names how a kill was detected.
+func oomDetectionOf(kill containerOOMKill) string {
+	switch {
+	case kill.init:
+		return oomDetectionInit
+	case kill.final:
+		return oomDetectionTerminal
+	default:
+		return oomDetectionRestart
+	}
 }
 
 // oomMarkers are the phrases a runtime uses to name an OOM kill. A bare "oom"
@@ -79,6 +111,31 @@ func oomKillID(kill containerOOMKill) string {
 		return "finished/" + kill.terminated.FinishedAt.UTC().Format(time.RFC3339)
 	}
 	return "restart/" + strconv.Itoa(int(kill.status.RestartCount))
+}
+
+// oomFinalKillMaxAge is how long after it finished a final kill is still
+// reported.
+//
+// A final kill stays in the status of a pod that is kept after it fails (a
+// CronJob's failed run, kept until failedJobsHistoryLimit removes it), and
+// the reconciler's memory of published kills starts empty after a zxporter
+// restart, so without a bound every such kill would be published again. A
+// kill read from lastState is not bounded: the container ran again since.
+const oomFinalKillMaxAge = 10 * time.Minute
+
+// isStaleFinalKill reports whether a final kill finished too long ago to be
+// reported. A final kill without a finish time is fresh when the caller sees
+// it as it happens (an informer event), and stale when the caller may be
+// reading an old status (the reconciler sweep).
+func isStaleFinalKill(kill containerOOMKill, now time.Time, unknownFinishIsFresh bool) bool {
+	if !kill.final {
+		return false
+	}
+	finished := kill.terminated.FinishedAt
+	if finished.IsZero() {
+		return !unknownFinishIsFresh
+	}
+	return now.Sub(finished.Time) > oomFinalKillMaxAge
 }
 
 // containerWillRestart reports whether the kubelet starts the container again
@@ -275,9 +332,51 @@ func cronJobNameFromJobName(jobName string) (string, bool) {
 	return jobName[:idx], true
 }
 
+// resolveReplicaSetOwner returns the Deployment or Argo Rollout that controls
+// the pod's ReplicaSet.
+//
+// getWorkloadInfo names a ReplicaSet's pod after a Deployment by stripping the
+// ReplicaSet's hash suffix, which also names an Argo Rollout's pod as a
+// Deployment, so a kill delivered under it matches no Rollout subscription.
+// The ReplicaSet is matched by UID as well as name, so a later ReplicaSet
+// reusing the name does not claim the pod. ok is false whenever the owner
+// cannot be read (the ReplicaSet is gone, or the read failed): the caller
+// keeps the identity it had rather than drop the kill.
+func resolveReplicaSetOwner(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod) (string, string, bool) {
+	ref := metav1.GetControllerOf(pod)
+	if client == nil || ref == nil || ref.Kind != kindReplicaSet {
+		return "", "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, oomWorkloadLookupTimeout)
+	defer cancel()
+
+	rs, err := client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if err != nil || (ref.UID != "" && rs.UID != ref.UID) {
+		return "", "", false
+	}
+	owner := metav1.GetControllerOf(rs)
+	if owner == nil {
+		return "", "", false
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil {
+		return "", "", false
+	}
+	switch {
+	case owner.Kind == kindRollout && gv.Group == argoRolloutsGroup:
+		return kindRollout, owner.Name, true
+	case owner.Kind == kindDeployment && gv.Group == "apps":
+		return kindDeployment, owner.Name, true
+	default:
+		return "", "", false
+	}
+}
+
 // buildOperatorOOMSnapshot builds the snapshot an OOM kill is delivered to the
-// operator under, naming a CronJob's pod by its CronJob. It fails when the
-// owner could not be decided.
+// operator under, naming a CronJob's pod by its CronJob and a ReplicaSet's pod
+// by the Deployment or Argo Rollout that controls it. It fails when a Job
+// pod's owner could not be decided; a ReplicaSet pod whose owner cannot be
+// read keeps the name getWorkloadInfo gives it.
 func buildOperatorOOMSnapshot(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -291,6 +390,11 @@ func buildOperatorOOMSnapshot(
 	snapshot := BuildOOMSnapshot(pod, cs)
 	if ok {
 		snapshot.WorkloadKind = kindCronJob
+		snapshot.WorkloadName = name
+		return snapshot, nil
+	}
+	if kind, name, ok := resolveReplicaSetOwner(ctx, client, pod); ok {
+		snapshot.WorkloadKind = kind
 		snapshot.WorkloadName = name
 	}
 	return snapshot, nil

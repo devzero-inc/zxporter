@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -32,6 +31,9 @@ const drainSettle = 5 * time.Millisecond
 // perf_uprobe event is refused with EACCES under BPF and PERFMON alone, whatever
 // the seccomp or AppArmor profile. Without it every executable is skipped as
 // "attach" and Stats.LastSkipError carries the kernel's answer.
+//
+// Outside the host's initial pid namespace (kind, k3d) the probes attach but
+// their records are not used: see MatchesRecords.
 func New() (*Tracker, error) {
 	// A no-op on kernels that account BPF memory to the cgroup (5.11+); on
 	// older ones it needs CAP_SYS_RESOURCE.
@@ -43,14 +45,9 @@ func New() (*Tracker, error) {
 		return nil, err
 	}
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[runtime.GOARCH]
-	return newTracker(k, func(path string) (Target, error) {
-		f, err := os.Open(path)
-		if err != nil {
-			return Target{}, err
-		}
-		defer func() { _ = f.Close() }()
-		return Resolve(f, machine)
-	}), nil
+	return newTracker(k, func(r io.ReaderAt) (Target, error) {
+		return Resolve(r, machine)
+	}, InHostPIDNamespace("/proc")), nil
 }
 
 type bpfKernel struct {

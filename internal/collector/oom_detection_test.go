@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 type recordingPublisher struct {
@@ -38,12 +40,14 @@ func (p *recordingPublisher) published() []*ContainerMetricsSnapshot {
 	return append([]*ContainerMetricsSnapshot(nil), p.snapshots...)
 }
 
+// oomTerminated is an OOM kill that finished a minute ago, recent enough for
+// a final kill to be reported (see oomFinalKillMaxAge).
 func oomTerminated(containerID string) *corev1.ContainerStateTerminated {
 	return &corev1.ContainerStateTerminated{
 		Reason:      ReasonOOMKilled,
 		ExitCode:    137,
 		ContainerID: containerID,
-		FinishedAt:  metav1.NewTime(time.Date(2026, 12, 18, 10, 40, 24, 0, time.UTC)),
+		FinishedAt:  metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second)),
 	}
 }
 
@@ -546,6 +550,547 @@ func TestEventCollector_HandsSandboxFailuresThatMayBeOOMToTheHandler(t *testing.
 				assert.Equal(t, sandboxFailure{"demo", "loadgen-x", initDied}, got)
 			case <-time.After(time.Second):
 				t.Fatal("handler not called")
+			}
+		})
+	}
+}
+
+// testPodCollector is a PodCollector whose batch channel the test reads.
+func testPodCollector(client *fake.Clientset, publisher MpaMetricsPublisher) (*PodCollector, chan CollectedResource) {
+	batchChan := make(chan CollectedResource, 20)
+	return &PodCollector{
+		client:         client,
+		batchChan:      batchChan,
+		logger:         logr.Discard(),
+		startupTracker: make(map[startupLifecycleKey]*startupLifecycleEntry),
+		mpaPublisher:   publisher,
+	}, batchChan
+}
+
+// oomEventPayloads drains the batch channel and returns the payload of each
+// container_oom_event in it.
+func oomEventPayloads(batchChan chan CollectedResource) []map[string]interface{} {
+	close(batchChan)
+	var payloads []map[string]interface{}
+	for r := range batchChan {
+		if r.ResourceType == ContainerOOMEvent {
+			payloads = append(payloads, r.Object.(map[string]interface{}))
+		}
+	}
+	return payloads
+}
+
+func TestPodCollectorUpdate_TagsEachOOMEventWithHowItWasDetected(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+
+	tests := []struct {
+		name string
+		// before and after are the pod the update carries; the update reveals
+		// exactly one kill.
+		before, after func() *corev1.Pod
+		want          string
+	}{
+		{
+			name: "a regular container restarted after the kill",
+			before: func() *corev1.Pod {
+				p := cronJobPod(running)
+				p.Spec.RestartPolicy = corev1.RestartPolicyAlways
+				return p
+			},
+			after: func() *corev1.Pod {
+				p := cronJobPod(running)
+				p.Spec.RestartPolicy = corev1.RestartPolicyAlways
+				p.Status.ContainerStatuses[0].RestartCount = 1
+				p.Status.ContainerStatuses[0].LastTerminationState.Terminated = oomTerminated("c1")
+				return p
+			},
+			want: "restart",
+		},
+		{
+			name:   "a regular container that will not run again",
+			before: func() *corev1.Pod { return cronJobPod(running) },
+			after:  func() *corev1.Pod { return cronJobPod(corev1.ContainerState{Terminated: oomTerminated("c1")}) },
+			want:   "terminal",
+		},
+		{
+			name: "a run-to-completion init container",
+			before: func() *corev1.Pod {
+				p := cronJobPod(waiting)
+				p.Spec.InitContainers = []corev1.Container{memoryLimited("migrate", "32Mi")}
+				p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "migrate", State: running}}
+				return p
+			},
+			after: func() *corev1.Pod {
+				p := cronJobPod(waiting)
+				p.Spec.InitContainers = []corev1.Container{memoryLimited("migrate", "32Mi")}
+				p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+					Name: "migrate", State: corev1.ContainerState{Terminated: oomTerminated("i1")},
+				}}
+				return p
+			},
+			want: "init",
+		},
+		{
+			name: "a native sidecar restarted after the kill",
+			before: func() *corev1.Pod {
+				p := cronJobPod(running)
+				sidecar := memoryLimited("proxy", "32Mi")
+				sidecar.RestartPolicy = &always
+				p.Spec.InitContainers = []corev1.Container{sidecar}
+				p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "proxy", State: running}}
+				return p
+			},
+			after: func() *corev1.Pod {
+				p := cronJobPod(running)
+				sidecar := memoryLimited("proxy", "32Mi")
+				sidecar.RestartPolicy = &always
+				p.Spec.InitContainers = []corev1.Container{sidecar}
+				p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+					Name: "proxy", RestartCount: 1, State: running,
+					LastTerminationState: corev1.ContainerState{Terminated: oomTerminated("s1")},
+				}}
+				return p
+			},
+			want: "init",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, batchChan := testPodCollector(fake.NewSimpleClientset(cronJobRunJob()), nil)
+
+			c.handlePodUpdate(tt.before(), tt.after())
+
+			payloads := oomEventPayloads(batchChan)
+			require.Len(t, payloads, 1)
+			assert.Equal(t, tt.want, payloads[0]["detection"])
+		})
+	}
+}
+
+// replicaSetPod is a pod of ReplicaSet checkout-7d9f8b6c5 whose container
+// restarted after an OOM kill.
+func replicaSetPod() *corev1.Pod {
+	isController := true
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "checkout-7d9f8b6c5-x2x9q",
+			Namespace: "shop",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "checkout-7d9f8b6c5", UID: "rs-uid",
+				Controller: &isController,
+			}},
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyAlways,
+			Containers:    []corev1.Container{memoryLimited("app", "256Mi")},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app", RestartCount: 1,
+				State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				LastTerminationState: corev1.ContainerState{Terminated: oomTerminated("c1")},
+			}},
+		},
+	}
+}
+
+// replicaSetControlledBy is the pod's ReplicaSet, controlled by the given owner.
+func replicaSetControlledBy(apiVersion, kind, name string) *appsv1.ReplicaSet {
+	isController := true
+	return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "checkout-7d9f8b6c5", Namespace: "shop", UID: "rs-uid",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: apiVersion, Kind: kind, Name: name, Controller: &isController,
+		}},
+	}}
+}
+
+func TestOOMReconcilerSweep_NamesAReplicaSetPodByTheWorkloadThatControlsIt(t *testing.T) {
+	recreated := replicaSetControlledBy("argoproj.io/v1alpha1", "Rollout", "checkout-canary")
+	recreated.UID = "rs-uid-2"
+
+	tests := []struct {
+		name     string
+		objects  []runtime.Object
+		failRead bool
+		wantKind string
+		wantName string
+	}{
+		{
+			name:     "an Argo Rollout's ReplicaSet",
+			objects:  []runtime.Object{replicaSetControlledBy("argoproj.io/v1alpha1", "Rollout", "checkout-canary")},
+			wantKind: "Rollout", wantName: "checkout-canary",
+		},
+		{
+			name:     "a Deployment's ReplicaSet",
+			objects:  []runtime.Object{replicaSetControlledBy("apps/v1", "Deployment", "checkout-main")},
+			wantKind: "Deployment", wantName: "checkout-main",
+		},
+		{
+			name:     "a ReplicaSet that is gone keeps the name guessed from the ReplicaSet",
+			wantKind: "Deployment", wantName: "checkout",
+		},
+		{
+			name:     "a ReplicaSet that cannot be read keeps the name guessed from the ReplicaSet",
+			objects:  []runtime.Object{replicaSetControlledBy("argoproj.io/v1alpha1", "Rollout", "checkout-canary")},
+			failRead: true,
+			wantKind: "Deployment", wantName: "checkout",
+		},
+		{
+			name:     "a later ReplicaSet of the same name does not claim the pod",
+			objects:  []runtime.Object{recreated},
+			wantKind: "Deployment", wantName: "checkout",
+		},
+		{
+			name:     "a Rollout kind of another API group is not an Argo Rollout",
+			objects:  []runtime.Object{replicaSetControlledBy("example.com/v1", "Rollout", "checkout-canary")},
+			wantKind: "Deployment", wantName: "checkout",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(append(tt.objects, replicaSetPod())...)
+			if tt.failRead {
+				client.PrependReactor("get", "replicasets", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewInternalError(errors.New("etcd timeout"))
+				})
+			}
+			publisher := &recordingPublisher{}
+			r := NewOOMReconciler(client, nil, publisher, logr.Discard())
+
+			r.sweep(context.Background())
+
+			published := publisher.published()
+			require.Len(t, published, 1, "the kill is published whether or not its owner can be read")
+			assert.Equal(t, tt.wantKind, published[0].WorkloadKind)
+			assert.Equal(t, tt.wantName, published[0].WorkloadName)
+		})
+	}
+}
+
+func TestPodCollectorDelete_ReportsAKillOnlyTheDeleteCarriesOnce(t *testing.T) {
+	withUID := func(p *corev1.Pod) *corev1.Pod {
+		p.UID = testPodUID
+		return p
+	}
+	running := func() *corev1.Pod {
+		return withUID(cronJobPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}))
+	}
+	killed := func() *corev1.Pod {
+		p := withUID(cronJobPod(corev1.ContainerState{Terminated: oomTerminated("c1")}))
+		p.Status.Phase = corev1.PodFailed
+		return p
+	}
+	// restartedAfterKill restarted after a kill no earlier event showed: a
+	// lastState kill, which the delete path never reports.
+	restartedAfterKill := func() *corev1.Pod {
+		p := running()
+		p.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		p.Status.ContainerStatuses[0].RestartCount = 1
+		p.Status.ContainerStatuses[0].LastTerminationState.Terminated = oomTerminated("c1")
+		return p
+	}
+
+	tests := []struct {
+		name string
+		// events drives the collector as its informer would.
+		events func(c *PodCollector)
+		want   int
+	}{
+		{
+			name: "a kill only the delete carries",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodDelete(killed())
+			},
+			want: 1,
+		},
+		{
+			name: "a kill only the delete carries, handed over as a tombstone",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodDelete(cache.DeletedFinalStateUnknown{Key: "qa-us/heavy-cron-29959840-ct7cq", Obj: killed()})
+			},
+			want: 1,
+		},
+		{
+			name: "a kill an update reported before the delete",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodUpdate(running(), killed())
+				c.handlePodDelete(killed())
+			},
+			want: 1,
+		},
+		{
+			name: "a lastState kill only the delete carries",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodDelete(restartedAfterKill())
+			},
+			want: 0,
+		},
+		{
+			name: "an old kill the pod already carried when first seen",
+			events: func(c *PodCollector) {
+				old := killed()
+				old.Status.ContainerStatuses[0].State.Terminated = oomTerminatedAt(time.Now().Add(-3 * time.Hour))
+				c.handlePodEvent(old, EventTypeAdd)
+				c.handlePodDelete(old)
+			},
+			want: 0,
+		},
+		{
+			name: "a pod deleted without a kill",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodDelete(cache.DeletedFinalStateUnknown{Key: "qa-us/heavy-cron-29959840-ct7cq", Obj: running()})
+			},
+			want: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := &recordingPublisher{}
+			c, batchChan := testPodCollector(fake.NewSimpleClientset(cronJobRunJob()), publisher)
+
+			tt.events(c)
+
+			assert.Len(t, oomEventPayloads(batchChan), tt.want, "OOM events sent to the backend")
+			if tt.want > 0 {
+				require.Eventually(t, func() bool { return len(publisher.published()) == tt.want },
+					time.Second, 10*time.Millisecond, "OOM kills published to the operator")
+			}
+			assert.Empty(t, c.observedKills, "the deleted pod is forgotten")
+		})
+	}
+}
+
+// testPodUID is the UID of the pod a test feeds the collector several times.
+const testPodUID = "pod-uid"
+
+// oomTerminatedAt is an OOM kill that finished at the given time.
+func oomTerminatedAt(finishedAt time.Time) *corev1.ContainerStateTerminated {
+	terminated := oomTerminated("c1")
+	terminated.FinishedAt = metav1.NewTime(finishedAt)
+	return terminated
+}
+
+func TestOOMReconcilerSweep_AfterARestartPublishesOnlyFreshFinalKills(t *testing.T) {
+	now := time.Now()
+	failedRun := func(terminated *corev1.ContainerStateTerminated) *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Terminated: terminated})
+		p.Status.Phase = corev1.PodFailed
+		return p
+	}
+	restarted := func(terminated *corev1.ContainerStateTerminated) *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		p.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
+		p.Status.ContainerStatuses[0].RestartCount = 1
+		p.Status.ContainerStatuses[0].LastTerminationState.Terminated = terminated
+		return p
+	}
+
+	tests := []struct {
+		name string
+		pod  *corev1.Pod
+		want int
+	}{
+		{name: "a failed run kept by the history limit, killed hours ago", pod: failedRun(oomTerminatedAt(now.Add(-3 * time.Hour)))},
+		{name: "a final kill without a finish time", pod: failedRun(oomTerminatedAt(time.Time{}))},
+		{name: "a final kill that just finished", pod: failedRun(oomTerminatedAt(now.Add(-time.Minute))), want: 1},
+		{name: "a restart kill read from lastState, however old", pod: restarted(oomTerminatedAt(now.Add(-3 * time.Hour))), want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := &recordingPublisher{}
+			// A new reconciler, as after a zxporter restart: nothing is marked seen.
+			r := NewOOMReconciler(fake.NewSimpleClientset(tt.pod, cronJobRunJob()), nil, publisher, logr.Discard())
+
+			r.sweep(context.Background())
+
+			assert.Len(t, publisher.published(), tt.want)
+		})
+	}
+}
+
+func TestPodCollectorUpdate_ReportsAFinalKillOnlyWhileFresh(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name       string
+		finishedAt time.Time
+		want       int
+	}{
+		{name: "finished a minute ago", finishedAt: now.Add(-time.Minute), want: 1},
+		{name: "finished an hour ago", finishedAt: now.Add(-time.Hour)},
+		{name: "no finish time, seen as it happens", want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := &recordingPublisher{}
+			c, batchChan := testPodCollector(fake.NewSimpleClientset(cronJobRunJob()), publisher)
+			running := cronJobPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+			killed := cronJobPod(corev1.ContainerState{Terminated: oomTerminatedAt(tt.finishedAt)})
+
+			c.handlePodUpdate(running, killed)
+
+			assert.Len(t, oomEventPayloads(batchChan), tt.want, "OOM events sent to the backend")
+			if tt.want > 0 {
+				require.Eventually(t, func() bool { return len(publisher.published()) == tt.want },
+					time.Second, 10*time.Millisecond, "OOM kills published to the operator")
+			}
+		})
+	}
+}
+
+func TestPodCollectorAdd_SendsAFreshFinalKillFoundAtStartupOnce(t *testing.T) {
+	now := time.Now()
+	failedRun := func(terminated *corev1.ContainerStateTerminated) func() *corev1.Pod {
+		return func() *corev1.Pod {
+			p := cronJobPod(corev1.ContainerState{Terminated: terminated})
+			p.UID = testPodUID
+			p.Status.Phase = corev1.PodFailed
+			return p
+		}
+	}
+	failedInit := func() *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}})
+		p.UID = testPodUID
+		p.Status.Phase = corev1.PodFailed
+		p.Spec.InitContainers = []corev1.Container{memoryLimited("migrate", "32Mi")}
+		p.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name: "migrate", State: corev1.ContainerState{Terminated: oomTerminatedAt(now.Add(-time.Minute))},
+		}}
+		return p
+	}
+	restarted := func() *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		p.UID = testPodUID
+		p.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		p.Status.ContainerStatuses[0].RestartCount = 1
+		p.Status.ContainerStatuses[0].LastTerminationState.Terminated = oomTerminatedAt(now.Add(-time.Minute))
+		return p
+	}
+	fresh := failedRun(oomTerminatedAt(now.Add(-time.Minute)))
+
+	tests := []struct {
+		name string
+		pod  func() *corev1.Pod
+		// then is what the informer delivers after the add, if anything.
+		then          func(c *PodCollector, pod func() *corev1.Pod)
+		wantDetection []interface{}
+	}{
+		{name: "a fresh final kill", pod: fresh, wantDetection: []interface{}{"terminal"}},
+		{name: "a fresh final init container kill", pod: failedInit, wantDetection: []interface{}{"init"}},
+		{name: "a final kill that finished hours ago", pod: failedRun(oomTerminatedAt(now.Add(-3 * time.Hour)))},
+		{name: "a final kill without a finish time", pod: failedRun(oomTerminatedAt(time.Time{}))},
+		{name: "a fresh restart kill read from lastState", pod: restarted},
+		{
+			name: "a fresh final kill, then an update of the pod",
+			pod:  fresh,
+			then: func(c *PodCollector, pod func() *corev1.Pod) {
+				updated := pod()
+				updated.ResourceVersion = "2"
+				c.handlePodUpdate(pod(), updated)
+			},
+			wantDetection: []interface{}{"terminal"},
+		},
+		{
+			name: "a fresh final kill, then the pod's delete",
+			pod:  fresh,
+			then: func(c *PodCollector, pod func() *corev1.Pod) {
+				c.handlePodDelete(pod())
+			},
+			wantDetection: []interface{}{"terminal"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, batchChan := testPodCollector(fake.NewSimpleClientset(cronJobRunJob()), nil)
+
+			c.handlePodEvent(tt.pod(), EventTypeAdd)
+			if tt.then != nil {
+				tt.then(c, tt.pod)
+			}
+
+			var detections []interface{}
+			for _, payload := range oomEventPayloads(batchChan) {
+				detections = append(detections, payload["detection"])
+			}
+			assert.Equal(t, tt.wantDetection, detections)
+		})
+	}
+}
+
+func TestPodCollector_DatesAFinalKillByWhenItFinishedOnEveryPath(t *testing.T) {
+	finished := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	failedRun := func() *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Terminated: oomTerminatedAt(finished)})
+		p.UID = testPodUID
+		p.Status.Phase = corev1.PodFailed
+		return p
+	}
+	running := func() *corev1.Pod {
+		p := cronJobPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		p.UID = testPodUID
+		return p
+	}
+	restarted := func() *corev1.Pod {
+		p := running()
+		p.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		p.Status.ContainerStatuses[0].RestartCount = 1
+		p.Status.ContainerStatuses[0].LastTerminationState.Terminated = oomTerminatedAt(finished)
+		return p
+	}
+
+	tests := []struct {
+		name   string
+		events func(c *PodCollector)
+		// wantFinished is whether the event is dated by the kill's finish
+		// time; otherwise it is dated by when zxporter saw it.
+		wantFinished bool
+	}{
+		{
+			name:         "a final kill an update reveals",
+			events:       func(c *PodCollector) { c.handlePodUpdate(running(), failedRun()) },
+			wantFinished: true,
+		},
+		{
+			name:         "a final kill found at startup",
+			events:       func(c *PodCollector) { c.handlePodEvent(failedRun(), EventTypeAdd) },
+			wantFinished: true,
+		},
+		{
+			name: "a final kill only the delete carries",
+			events: func(c *PodCollector) {
+				c.handlePodEvent(running(), EventTypeAdd)
+				c.handlePodDelete(failedRun())
+			},
+			wantFinished: true,
+		},
+		{
+			name:   "a restart kill",
+			events: func(c *PodCollector) { c.handlePodUpdate(running(), restarted()) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, batchChan := testPodCollector(fake.NewSimpleClientset(cronJobRunJob()), nil)
+			before := time.Now()
+
+			tt.events(c)
+
+			payloads := oomEventPayloads(batchChan)
+			require.Len(t, payloads, 1)
+			at, err := time.Parse(time.RFC3339Nano, payloads[0]["timestamp"].(string))
+			require.NoError(t, err)
+			if tt.wantFinished {
+				assert.True(t, finished.Equal(at), "dated %s, want the finish time %s", at, finished)
+			} else {
+				assert.False(t, at.Before(before), "dated %s, want the time it was seen", at)
 			}
 		})
 	}
