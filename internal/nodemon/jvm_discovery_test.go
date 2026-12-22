@@ -25,7 +25,7 @@ func TestReadJVMFlagsFromProcEnviron(t *testing.T) {
 	require.NoError(t, f.Sync())
 
 	env := readEnvVars(f.Name(), "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS")
-	flags, _, _ := ParseJVMFlagsWithSources("java", env)
+	flags, _ := ParseJVMFlagsWithSources("java", env)
 	parsed := flags
 	require.NotNil(t, parsed.XmsBytes)
 	require.NotNil(t, parsed.XmxBytes)
@@ -215,7 +215,7 @@ func TestParseJVMFlags_EnvPrecedenceMatchesRealJVM(t *testing.T) {
 		"JAVA_OPTS":         "-Xmx160m -Xms40m",
 	}
 
-	flags, sources, _ := ParseJVMFlagsWithSources("java -jar app.jar", env)
+	flags, sources := ParseJVMFlagsWithSources("java -jar app.jar", env)
 	if flags.XmxBytes == nil || *flags.XmxBytes != 128<<20 {
 		t.Fatalf("expected JDK_JAVA_OPTIONS Xmx=128m to win, got %v", flags.XmxBytes)
 	}
@@ -227,7 +227,7 @@ func TestParseJVMFlags_EnvPrecedenceMatchesRealJVM(t *testing.T) {
 	}
 
 	// cmdline still beats every env var.
-	flags, sources, _ = ParseJVMFlagsWithSources("java -Xmx80m -jar app.jar", env)
+	flags, sources = ParseJVMFlagsWithSources("java -Xmx80m -jar app.jar", env)
 	if flags.XmxBytes == nil || *flags.XmxBytes != 80<<20 {
 		t.Fatalf("expected cmdline Xmx=80m to win, got %v", flags.XmxBytes)
 	}

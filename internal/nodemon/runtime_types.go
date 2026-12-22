@@ -36,8 +36,6 @@ type RuntimeProcessMetric struct {
 	Version       string `json:"version,omitempty"`
 	VersionSource string `json:"version_source,omitempty"` // "env" | "maps" | "exe-path" | "comm" | "buildinfo" | "binary-scan" | "elf-comment" | "cmdline"
 
-	RawCmdline string `json:"raw_cmdline,omitempty"`
-
 	// GoEnv is the GOMEMLIMIT / GOGC the process started with, set only for
 	// runtime "go" when its environ is readable; nil means unknown (see GoEnv).
 	GoEnv *GoEnv `json:"go_env,omitempty"`

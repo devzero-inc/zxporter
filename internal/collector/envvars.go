@@ -64,10 +64,8 @@ var envVarFields = map[string]struct{}{
 //     env included (f:env → k:{"name":"DB_PASSWORD"}). Informers strip it,
 //     but the cluster snapshot's refresh path lists objects straight from the
 //     API.
-//   - jvmRawCmdline: zxporter-nodemon appends the raw JAVA_TOOL_OPTIONS,
-//     JDK_JAVA_OPTIONS and JAVA_OPTS values from /proc/<pid>/environ to the
-//     JVM command line. The flags dakr sizes from (-Xmx, MaxRAMPercentage, ...)
-//     are sent parsed in their own fields and are kept.
+//   - jvmRawCmdline: a legacy field with the JVM command line plus
+//     JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS and JAVA_OPTS.
 //   - the kubectl.kubernetes.io/last-applied-configuration annotation, a full
 //     JSON copy of the applied object, env included. Informers already strip
 //     it from their caches (StripMetadataTransform).

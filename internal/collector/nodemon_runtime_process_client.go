@@ -23,8 +23,6 @@ type NodemonRuntimeProcessMetrics struct {
 	Version       string `json:"version,omitempty"`
 	VersionSource string `json:"version_source,omitempty"`
 
-	RawCmdline string `json:"raw_cmdline,omitempty"`
-
 	// GoEnv mirrors nodemon.GoEnv: set only for runtime "go" when nodemon
 	// could read the process's environ, nil when that is unknown.
 	GoEnv *RuntimeGoEnv `json:"go_env,omitempty"`
@@ -256,7 +254,6 @@ type ContainerRuntimeProcess struct {
 	Runtime       string `json:"runtime"`
 	Version       string `json:"version,omitempty"`
 	VersionSource string `json:"versionSource,omitempty"`
-	RawCmdline    string `json:"rawCmdline,omitempty"`
 	// GoEnv is absent when nodemon could not read the process's environ (or the
 	// runtime is not Go), and an empty object when it could and neither
 	// variable is set.
@@ -292,7 +289,6 @@ func RuntimeProcessesFromNodemon(metrics []NodemonRuntimeProcessMetrics) []Conta
 			Runtime:       m.Runtime,
 			Version:       m.Version,
 			VersionSource: m.VersionSource,
-			RawCmdline:    m.RawCmdline,
 			GoEnv:         m.GoEnv,
 			GoHeap:        runtimeGoHeapFromNodemon(m.GoHeap),
 		})

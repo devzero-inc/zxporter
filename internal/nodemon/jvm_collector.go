@@ -276,7 +276,7 @@ func newJVMMetric(proc JavaProcess, info containerInfo, nodeName string) JVMMetr
 		PidNS:       proc.PidNS,
 		Timestamp:   time.Now().UTC(),
 	}
-	m.FlagsExtracted, m.FlagSources, m.RawCmdline = ParseJVMFlagsWithSources(proc.CmdLine, proc.EnvJavaOpts)
+	m.FlagsExtracted, m.FlagSources = ParseJVMFlagsWithSources(proc.CmdLine, proc.EnvJavaOpts)
 	return m
 }
 
@@ -304,7 +304,6 @@ func normalizeJavaVersion(v string) string {
 func buildJVMMetric(counters map[string]any, proc JavaProcess, info containerInfo, nodeName string) JVMMetric {
 	m := newJVMMetric(proc, info, nodeName)
 
-	m.JavaCommand, _ = hsStr(counters, "sun.rt.javaCommand")
 	m.JavaVersion, _ = hsStr(counters, "java.property.java.version")
 
 	// Heap capacity: try aggregate heap counter first, then sum per-space counters.

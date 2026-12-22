@@ -12,7 +12,6 @@ type JVMMetric struct {
 	PidHost     int    `json:"pid_host"`
 	PidNS       int    `json:"pid_ns"`
 
-	JavaCommand string `json:"java_command,omitempty"`
 	JavaVersion string `json:"java_version,omitempty"`
 
 	HeapSizeBytes    int64 `json:"heap_size_bytes"`
@@ -25,11 +24,7 @@ type JVMMetric struct {
 
 	FlagsExtracted JVMFlagsExtracted `json:"flags_extracted"`
 	FlagSources    JVMFlagSources    `json:"flag_sources,omitempty"`
-	// RawCmdline is the effective command line including env-injected options
-	// (JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, JAVA_OPTS). Note: this may contain
-	// sensitive values if secrets are passed via JVM system properties or env vars.
-	RawCmdline string    `json:"raw_cmdline,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	Timestamp      time.Time         `json:"timestamp"`
 }
 
 // JVMFlagSources describes where each extracted JVM flag value came from.
