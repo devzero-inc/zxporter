@@ -39,16 +39,16 @@ func TestFetchAllContainerSnapshots_UsesOneBoundedCompositeWave(t *testing.T) {
 	}
 	wantJVM := NodemonJVMMetrics{
 		NodeName: "node", Pod: "pod", Namespace: "ns", Container: "app", ContainerID: "cid",
-		PidHost: 100, PidNS: 1, JavaCommand: "java -jar app.jar", JavaVersion: "26",
+		PidHost: 100, PidNS: 1, JavaVersion: "26",
 		HeapSizeBytes: 122, HeapUsedBytes: 123, HeapMaxSizeBytes: 124,
 		FlagsExtracted: map[string]any{"xmx_bytes": float64(124)},
 		FlagSources:    map[string]any{"xmx_bytes": "cmdline"},
-		RawCmdline:     "-Xmx124", Timestamp: timestamp,
+		Timestamp:      timestamp,
 	}
 	wantRuntime := NodemonRuntimeProcessMetrics{
 		Runtime: "go", NodeName: "node", Pod: "pod", Namespace: "ns", Container: "app",
 		ContainerID: "cid", PidHost: 200, PidNS: 2, Version: "go1.26",
-		VersionSource: "buildinfo", RawCmdline: "./app", Timestamp: timestamp,
+		VersionSource: "buildinfo", Timestamp: timestamp,
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

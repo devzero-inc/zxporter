@@ -243,10 +243,7 @@ func ParseJVMFlags(cmdline string) JVMFlagsExtracted {
 //   - env vars are applied in the following precedence order:
 //     JDK_JAVA_OPTIONS, JAVA_TOOL_OPTIONS, JAVA_OPTS (matching real JVM
 //     last-occurrence-wins semantics — see the comment at the application loop)
-//
-// The returned effectiveCmdline is the cmdline plus the env options appended as
-// tokens for observability.
-func ParseJVMFlagsWithSources(cmdline string, envJavaOpts map[string]string) (JVMFlagsExtracted, JVMFlagSources, string) {
+func ParseJVMFlagsWithSources(cmdline string, envJavaOpts map[string]string) (JVMFlagsExtracted, JVMFlagSources) {
 	flags := JVMFlagsExtracted{}
 	src := JVMFlagSources{}
 
@@ -302,7 +299,6 @@ func ParseJVMFlagsWithSources(cmdline string, envJavaOpts map[string]string) (JV
 	// JAVA_TOOL_OPTIONS=-Xmx96m and JDK_JAVA_OPTIONS=-Xmx128m the JVM runs a
 	// 128MiB heap.) JAVA_OPTS is not read by the JVM at all — it's a shell-script
 	// convention — so it ranks last as a best-effort hint.
-	effective := strings.TrimSpace(cmdline)
 	for _, k := range []string{"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JAVA_OPTS"} {
 		v := ""
 		if envJavaOpts != nil {
@@ -311,14 +307,10 @@ func ParseJVMFlagsWithSources(cmdline string, envJavaOpts map[string]string) (JV
 		if strings.TrimSpace(v) == "" {
 			continue
 		}
-		toks := splitJavaOpts(v)
-		if len(toks) > 0 {
-			effective = strings.TrimSpace(effective + "  " + strings.Join(toks, " "))
-		}
-		applyTokens(toks, k)
+		applyTokens(splitJavaOpts(v), k)
 	}
 
-	return flags, src, effective
+	return flags, src
 }
 
 func splitJavaOpts(s string) []string {

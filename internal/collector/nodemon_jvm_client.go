@@ -20,7 +20,6 @@ type NodemonJVMMetrics struct {
 	PidHost     int    `json:"pid_host"`
 	PidNS       int    `json:"pid_ns"`
 
-	JavaCommand string `json:"java_command,omitempty"`
 	JavaVersion string `json:"java_version,omitempty"`
 
 	HeapSizeBytes    int64 `json:"heap_size_bytes"`
@@ -29,7 +28,6 @@ type NodemonJVMMetrics struct {
 
 	FlagsExtracted map[string]any `json:"flags_extracted"`
 	FlagSources    map[string]any `json:"flag_sources,omitempty"`
-	RawCmdline     string         `json:"raw_cmdline,omitempty"`
 	Timestamp      time.Time      `json:"timestamp"`
 }
 
@@ -53,12 +51,10 @@ func IndexJVMMetricsByContainer(metrics []NodemonJVMMetrics) map[gpuContainerKey
 // for attachment to ContainerMetricsSnapshot.
 func JVMMetricsFromNodemon(m NodemonJVMMetrics) map[string]interface{} {
 	out := map[string]interface{}{
-		"JavaCommand":      m.JavaCommand,
 		"JavaVersion":      m.JavaVersion,
 		"HeapSizeBytes":    m.HeapSizeBytes,
 		"HeapUsedBytes":    m.HeapUsedBytes,
 		"HeapMaxSizeBytes": m.HeapMaxSizeBytes,
-		"RawCmdline":       m.RawCmdline,
 	}
 	if b, err := json.Marshal(m.FlagsExtracted); err == nil {
 		out["FlagsExtractedJSON"] = string(b)

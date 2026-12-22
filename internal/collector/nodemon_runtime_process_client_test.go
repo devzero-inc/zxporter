@@ -163,8 +163,8 @@ func TestGCCycleCounter_KeepsTheContainersGCCountGrowing(t *testing.T) {
 
 func TestIndexRuntimeProcessMetricsByContainer_KeepsTheGoProcessWithTheBestHeapMeasurement(t *testing.T) {
 	small, big := uint64(10), uint64(20)
-	entry := func(cmd, version string, heap *NodemonGoHeap) NodemonRuntimeProcessMetrics {
-		return NodemonRuntimeProcessMetrics{Runtime: "go", Pod: "p", Container: "c", Namespace: "n", RawCmdline: cmd, Version: version, GoHeap: heap}
+	entry := func(id, version string, heap *NodemonGoHeap) NodemonRuntimeProcessMetrics {
+		return NodemonRuntimeProcessMetrics{Runtime: "go", Pod: "p", Container: "c", Namespace: "n", ContainerID: id, Version: version, GoHeap: heap}
 	}
 	for _, tc := range []struct {
 		name  string
@@ -183,7 +183,7 @@ func TestIndexRuntimeProcessMetricsByContainer_KeepsTheGoProcessWithTheBestHeapM
 			got := IndexRuntimeProcessMetricsByContainer([]NodemonRuntimeProcessMetrics{tc.first, tc.then})
 			entries := got[gpuContainerKey{Pod: "p", Container: "c", Namespace: "n"}]
 			require.Len(t, entries, 1)
-			assert.Equal(t, tc.want, entries[0].RawCmdline)
+			assert.Equal(t, tc.want, entries[0].ContainerID)
 		})
 	}
 }

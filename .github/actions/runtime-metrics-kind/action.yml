@@ -507,14 +507,19 @@ runs:
                 raise SystemExit(
                     f'{runtime_name} ({pod_prefix}) expected version {version_prefix}x (fixture image pin), '
                     f'got {m["version"]!r}')
-            if not m.get('raw_cmdline'):
-                raise SystemExit(f'{runtime_name} ({pod_prefix}) expected raw_cmdline to be populated, got {m!r}')
+            if 'raw_cmdline' in m:
+                raise SystemExit(f'{runtime_name} ({pod_prefix}) served a command line: {m!r}')
 
         # Cross-container isolation: a detection must carry its own pod's
         # metadata, not leak another container's.
         go_entry = [m for m in by_runtime.get('go', []) if (m.get('pod', '') or '').startswith('go-app')][0]
         if go_entry.get('namespace') != 'runtime-spike' or not go_entry.get('container_id'):
             raise SystemExit(f'go-app entry has bad pod metadata: {go_entry!r}')
+
+        # Command lines and the Java main class stay on the node.
+        for m in runtime.get('jvm', []):
+            if 'raw_cmdline' in m or 'java_command' in m:
+                raise SystemExit(f'jvm entry served a command line: {m!r}')
 
         print('OK')
         PY

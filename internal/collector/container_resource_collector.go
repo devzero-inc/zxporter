@@ -832,12 +832,10 @@ func (c *ContainerResourceCollector) processContainerMetrics(
 	}
 
 	if len(jvmMetrics) > 0 {
-		metricsSnapshot.JvmJavaCommand = strFromMap(jvmMetrics, "JavaCommand")
 		metricsSnapshot.JvmJavaVersion = strFromMap(jvmMetrics, "JavaVersion")
 		metricsSnapshot.JvmHeapSizeBytes = i64FromMap(jvmMetrics, "HeapSizeBytes")
 		metricsSnapshot.JvmHeapUsedBytes = i64FromMap(jvmMetrics, "HeapUsedBytes")
 		metricsSnapshot.JvmHeapMaxSizeBytes = i64FromMap(jvmMetrics, "HeapMaxSizeBytes")
-		metricsSnapshot.JvmRawCmdline = strFromMap(jvmMetrics, "RawCmdline")
 		metricsSnapshot.JvmFlagsExtractedJSON = strFromMap(jvmMetrics, "FlagsExtractedJSON")
 		metricsSnapshot.JvmFlagSourcesJSON = strFromMap(jvmMetrics, "FlagSourcesJSON")
 	}

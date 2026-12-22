@@ -387,7 +387,6 @@ func buildRuntimeProcessMetrics(
 			PidNS:         proc.PidNS,
 			Version:       info.Version,
 			VersionSource: info.Source,
-			RawCmdline:    proc.CmdLine,
 			GoEnv:         goEnv,
 			Timestamp:     time.Now().UTC(),
 		})

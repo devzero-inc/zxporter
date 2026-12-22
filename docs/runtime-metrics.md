@@ -77,7 +77,6 @@ Example entry:
   "pid_ns": 1,
   "version": "1.26.3",
   "version_source": "buildinfo",
-  "raw_cmdline": "caddy run --config /etc/caddy/Caddyfile",
   "go_env": {"GOMEMLIMIT": "1800MiB", "GOGC": "off"},
   "timestamp": "2026-07-01T20:41:09Z"
 }
