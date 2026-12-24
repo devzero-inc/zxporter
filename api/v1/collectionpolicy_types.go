@@ -113,6 +113,9 @@ type Exclusions struct {
 	// Cursor WorkerDeployment (workers.cursor.com) Exclusions
 	ExcludedWorkerDeployments []ExcludedWorkerDeployment `json:"excludedWorkerDeployments,omitempty"`
 
+	// Argo Workflows CronWorkflow Exclusions, with the Workflows they start
+	ExcludedCronWorkflows []ExcludedCronWorkflow `json:"excludedCronWorkflows,omitempty"`
+
 	// Argo CD Exclusions
 	ExcludedArgoCDApplications    []ExcludedArgoCDApplication    `json:"excludedArgoCDApplications,omitempty"`
 	ExcludedArgoCDApplicationSets []ExcludedArgoCDApplicationSet `json:"excludedArgoCDApplicationSets,omitempty"`
@@ -477,6 +480,15 @@ type ExcludedWorkerDeployment struct {
 	Namespace string `json:"namespace"`
 
 	// Name is the WorkerDeployment's name
+	Name string `json:"name"`
+}
+
+// ExcludedCronWorkflow identifies an Argo CronWorkflow to exclude from collection
+type ExcludedCronWorkflow struct {
+	// Namespace is the CronWorkflow's namespace
+	Namespace string `json:"namespace"`
+
+	// Name is the CronWorkflow's name
 	Name string `json:"name"`
 }
 

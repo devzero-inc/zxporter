@@ -20,6 +20,9 @@ const (
 	KindDeployment  = "Deployment"
 	KindStatefulSet = "StatefulSet"
 	KindReplicaSet  = "ReplicaSet"
+
+	KindWorkflow     = "Workflow"     // argoproj.io
+	KindCronWorkflow = "CronWorkflow" // argoproj.io
 )
 
 var kindToGVR = map[string]schema.GroupVersionResource{
@@ -31,6 +34,9 @@ var kindToGVR = map[string]schema.GroupVersionResource{
 	KindJob:         {Group: "batch", Version: "v1", Resource: "jobs"},
 	KindCronJob:     {Group: "batch", Version: "v1", Resource: "cronjobs"},
 	KindRollout:     {Group: "argoproj.io", Version: "v1alpha1", Resource: "rollouts"},
+
+	KindWorkflow:     {Group: "argoproj.io", Version: "v1alpha1", Resource: "workflows"},
+	KindCronWorkflow: {Group: "argoproj.io", Version: "v1alpha1", Resource: "cronworkflows"},
 }
 
 // Workload represents a resolved Kubernetes workload.
@@ -215,6 +221,19 @@ func (r *workloadResolver) findPodOwner(ctx context.Context, pod metav1.Object) 
 			Namespace: namespace,
 			Kind:      KindJob,
 		}, nil
+
+	case KindWorkflow:
+		run := &Workload{Name: ownerRef.Name, Namespace: namespace, Kind: KindWorkflow}
+		wf, err := r.dynClient.Resource(kindToGVR[KindWorkflow]).
+			Namespace(namespace).
+			Get(ctx, ownerRef.Name, metav1.GetOptions{})
+		if err != nil {
+			return run, nil // another project's Workflow, or one already deleted
+		}
+		if wfOwner := metav1.GetControllerOfNoCopy(wf); wfOwner != nil && wfOwner.Kind == KindCronWorkflow {
+			return &Workload{Name: wfOwner.Name, Namespace: namespace, Kind: KindCronWorkflow}, nil
+		}
+		return run, nil
 
 	default:
 		return &Workload{

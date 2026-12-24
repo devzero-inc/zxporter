@@ -171,6 +171,24 @@ spec:
                       - namespace
                       type: object
                     type: array
+                  excludedCronWorkflows:
+                    description: Argo Workflows CronWorkflow Exclusions, with the
+                      Workflows they start
+                    items:
+                      description: ExcludedCronWorkflow identifies an Argo CronWorkflow
+                        to exclude from collection
+                      properties:
+                        name:
+                          description: Name is the CronWorkflow's name
+                          type: string
+                        namespace:
+                          description: Namespace is the CronWorkflow's namespace
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      type: object
+                    type: array
                   excludedCustomResources:
                     items:
                       description: ExcludedCustomResource identifies a custom resource

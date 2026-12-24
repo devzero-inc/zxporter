@@ -16,14 +16,16 @@ import (
 )
 
 var testGVRs = map[schema.GroupVersionResource]string{
-	kindToGVR[KindPod]:         "PodList",
-	kindToGVR[KindReplicaSet]:  "ReplicaSetList",
-	kindToGVR[KindDeployment]:  "DeploymentList",
-	kindToGVR[KindStatefulSet]: "StatefulSetList",
-	kindToGVR[KindDaemonSet]:   "DaemonSetList",
-	kindToGVR[KindJob]:         "JobList",
-	kindToGVR[KindCronJob]:     "CronJobList",
-	kindToGVR[KindRollout]:     "RolloutList",
+	kindToGVR[KindPod]:          "PodList",
+	kindToGVR[KindReplicaSet]:   "ReplicaSetList",
+	kindToGVR[KindDeployment]:   "DeploymentList",
+	kindToGVR[KindStatefulSet]:  "StatefulSetList",
+	kindToGVR[KindDaemonSet]:    "DaemonSetList",
+	kindToGVR[KindJob]:          "JobList",
+	kindToGVR[KindCronJob]:      "CronJobList",
+	kindToGVR[KindWorkflow]:     "WorkflowList",
+	kindToGVR[KindCronWorkflow]: "CronWorkflowList",
+	kindToGVR[KindRollout]:      "RolloutList",
 }
 
 func TestFindWorkloadForPod(t *testing.T) {
@@ -184,6 +186,37 @@ func TestFindWorkloadForPod(t *testing.T) {
 		require.Equal(t, KindCronJob, kind)
 		require.Equal(t, "my-cron", name)
 	})
+
+	for _, tt := range []struct {
+		name     string
+		runs     []*unstructured.Unstructured
+		wantKind string
+		wantName string
+	}{
+		{
+			"pod of a workflow a cronworkflow started",
+			[]*unstructured.Unstructured{newUnstructuredObj("argoproj.io/v1alpha1", "Workflow", "etl-1", "default", nil,
+				[]metav1.OwnerReference{{Kind: KindCronWorkflow, Name: "etl", Controller: &isController}})},
+			KindCronWorkflow, "etl",
+		},
+		{
+			"pod of a standalone workflow",
+			[]*unstructured.Unstructured{newUnstructuredObj("argoproj.io/v1alpha1", "Workflow", "etl-1", "default", nil, nil)},
+			KindWorkflow, "etl-1",
+		},
+		{"pod of a workflow already deleted", nil, KindWorkflow, "etl-1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := newUnstructuredObj("v1", "Pod", "etl-1-load-1", "default", nil,
+				[]metav1.OwnerReference{{Kind: KindWorkflow, Name: "etl-1", Controller: &isController}})
+			r := newTestResolver(t, nil, append(tt.runs, pod)...)
+
+			kind, name, err := r.FindWorkloadForPod(ctx, "etl-1-load-1", "default")
+			require.NoError(t, err)
+			require.Equal(t, tt.wantKind, kind)
+			require.Equal(t, tt.wantName, name)
+		})
+	}
 
 	t.Run("pod owned by job with no cronjob", func(t *testing.T) {
 		pod := newUnstructuredObj("v1", "Pod", "my-job-xyz", "default", nil,
