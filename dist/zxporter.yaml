@@ -206,6 +206,21 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - analysis.scaleops.sh
+  - autoscaling.cast.ai
+  - castware.cast.ai
+  - constraints.gatekeeper.sh
+  - live.cast.ai
+  - perfectscale.io
+  - pod-mutations.cast.ai
+  - status.gatekeeper.sh
+  resources:
+  - '*'
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - apiextensions.k8s.io
   resources:
   - customresourcedefinitions
@@ -263,15 +278,6 @@ rules:
   - batch.volcano.sh
   resources:
   - jobs
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - constraints.gatekeeper.sh
-  - status.gatekeeper.sh
-  resources:
-  - '*'
   verbs:
   - get
   - list

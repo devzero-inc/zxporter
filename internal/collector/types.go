@@ -25,6 +25,7 @@ func AllResourceTypes() []ResourceType {
 		FlaggerCanary, FlaggerMetricTemplate, FlaggerAlertProvider,
 		RuntimeClass,
 		WorkerDeployment,
+		ExternalResource,
 	}
 }
 

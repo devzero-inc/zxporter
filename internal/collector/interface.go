@@ -213,6 +213,9 @@ const (
 	// WorkerDeployment is Cursor's worker pool (workers.cursor.com/v1). Its
 	// controller creates pods directly from spec.template.
 	WorkerDeployment
+	// ExternalResource is any object of an API group in externalResourceGroups,
+	// sent without interpreting it.
+	ExternalResource
 )
 
 // String returns the string representation of the ResourceType
@@ -315,6 +318,7 @@ func (r ResourceType) String() string {
 		FlaggerAlertProvider:               "flagger_alert_provider",
 		RuntimeClass:                       "runtime_class",
 		WorkerDeployment:                   "worker_deployment",
+		ExternalResource:                   "external_resource",
 	}
 
 	if name, ok := names[r]; ok {
@@ -421,6 +425,7 @@ var resourceProtoTypes = map[ResourceType]gen.ResourceType{
 	FlaggerAlertProvider:               gen.ResourceType_RESOURCE_TYPE_FLAGGER_ALERT_PROVIDER,
 	RuntimeClass:                       gen.ResourceType_RESOURCE_TYPE_RUNTIME_CLASS,
 	WorkerDeployment:                   gen.ResourceType_RESOURCE_TYPE_WORKER_DEPLOYMENT,
+	ExternalResource:                   gen.ResourceType_RESOURCE_TYPE_EXTERNAL_RESOURCE,
 }
 
 // ProtoType returns the protobuf wire enum for the ResourceType.

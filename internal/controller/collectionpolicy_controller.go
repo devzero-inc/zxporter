@@ -362,6 +362,10 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups=constraints.gatekeeper.sh,resources=*,verbs=get;list;watch
 // +kubebuilder:rbac:groups=status.gatekeeper.sh,resources=*,verbs=get;list;watch
 
+// External resource groups (optional), collected without interpreting them.
+// Keep in step with externalResourceGroups in the collector package.
+// +kubebuilder:rbac:groups=analysis.scaleops.sh;autoscaling.cast.ai;castware.cast.ai;live.cast.ai;perfectscale.io;pod-mutations.cast.ai,resources=*,verbs=get;list;watch
+
 // FluxCD GitOps sources, reconcilers and notification kinds (optional - only
 // if Flux installed). image.toolkit.fluxcd.io is the image-reflector/
 // image-automation controllers, an optional add-on even on Flux clusters.
@@ -2001,6 +2005,17 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 			replacedCollector = collector.NewGatekeeperConstraintCollector(
 				r.DynamicClient,
 				r.DiscoveryClient,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
+		case "external_resource":
+			replacedCollector = collector.NewExternalResourceCollector(
+				r.DynamicClient,
+				r.DiscoveryClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedNamespaces,
 				collector.DefaultMaxBatchSize,
 				collector.DefaultMaxBatchTime,
 				logger,
@@ -4247,6 +4262,31 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 			},
 		},
 		{
+			collector: collector.NewExternalResourceCollector(
+				r.DynamicClient,
+				r.DiscoveryClient,
+				config.TargetNamespaces,
+				config.ExcludedNamespaces,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.ExternalResource,
+			factory: func() collector.ResourceCollector {
+				return collector.NewExternalResourceCollector(
+					r.DynamicClient,
+					r.DiscoveryClient,
+					config.TargetNamespaces,
+					config.ExcludedNamespaces,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		{
 			collector: collector.NewSchedulerMetricsCollector(
 				r.K8sClient,
 				collector.NewSchedulerMetricsHTTPClientOrFailing(logger),
@@ -4858,6 +4898,17 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 				replacedCollector = collector.NewGatekeeperConstraintCollector(
 					r.DynamicClient,
 					r.DiscoveryClient,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			case "external_resource":
+				replacedCollector = collector.NewExternalResourceCollector(
+					r.DynamicClient,
+					r.DiscoveryClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedNamespaces,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,
 					logger,
