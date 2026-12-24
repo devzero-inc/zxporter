@@ -698,6 +698,8 @@ func TestResolveWorkload_DirectOwner(t *testing.T) {
 	}{
 		{name: "cursor WorkerDeployment owns the pod", apiVersion: "workers.cursor.com/v1", kind: "WorkerDeployment", wantKind: "WorkerDeployment", wantName: "owner"},
 		{name: "temporal WorkerDeployment is not a pod owner", apiVersion: "temporal.io/v1alpha1", kind: "WorkerDeployment"},
+		{name: "argo Workflow is named as the run", apiVersion: "argoproj.io/v1alpha1", kind: "Workflow", wantKind: "Workflow", wantName: "owner"},
+		{name: "another project's Workflow is not a pod owner", apiVersion: "example.com/v1", kind: "Workflow"},
 		{name: "StatefulSet", apiVersion: "apps/v1", kind: "StatefulSet", wantKind: "StatefulSet", wantName: "owner"},
 	}
 	for _, tt := range tests {

@@ -154,6 +154,7 @@ type PolicyConfig struct {
 	ExcludedScheduledSparkApplications []collector.ExcludedScheduledSparkApplication
 	ExcludedCNPGClusters               []collector.ExcludedCNPGCluster
 	ExcludedWorkerDeployments          []collector.ExcludedWorkerDeployment
+	ExcludedCronWorkflows              []collector.ExcludedCronWorkflow
 	ExcludedArgoCDApplications         []collector.ExcludedArgoCDApplication
 	ExcludedArgoCDApplicationSets      []collector.ExcludedArgoCDApplicationSet
 	ExcludedFlaggerCanaries            []collector.ExcludedFlaggerCanary
@@ -341,6 +342,7 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups=batch.volcano.sh,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,resources=clusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workers.cursor.com,resources=workerdeployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=argoproj.io,resources=cronworkflows;workflows,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications;scheduledsparkapplications,verbs=get;list;watch
 
 // WorkloadRecommendation CRD for syncing in-cluster recommendations back to control plane
@@ -361,6 +363,10 @@ func (c PolicyConfig) String() string {
 // +kubebuilder:rbac:groups=templates.gatekeeper.sh,resources=constrainttemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups=constraints.gatekeeper.sh,resources=*,verbs=get;list;watch
 // +kubebuilder:rbac:groups=status.gatekeeper.sh,resources=*,verbs=get;list;watch
+
+// External resource groups (optional), collected without interpreting them.
+// Keep in step with externalResourceGroups in the collector package.
+// +kubebuilder:rbac:groups=analysis.scaleops.sh;autoscaling.cast.ai;castware.cast.ai;live.cast.ai;perfectscale.io;pod-mutations.cast.ai,resources=*,verbs=get;list;watch
 
 // FluxCD GitOps sources, reconcilers and notification kinds (optional - only
 // if Flux installed). image.toolkit.fluxcd.io is the image-reflector/
@@ -1036,6 +1042,14 @@ func (r *CollectionPolicyReconciler) createNewConfig(
 		})
 	}
 
+	// Argo CronWorkflows
+	for _, cw := range envSpec.Exclusions.ExcludedCronWorkflows {
+		newConfig.ExcludedCronWorkflows = append(newConfig.ExcludedCronWorkflows, collector.ExcludedCronWorkflow{
+			Namespace: cw.Namespace,
+			Name:      cw.Name,
+		})
+	}
+
 	// Argo CD Applications
 	for _, app := range envSpec.Exclusions.ExcludedArgoCDApplications {
 		newConfig.ExcludedArgoCDApplications = append(
@@ -1346,6 +1360,11 @@ func (r *CollectionPolicyReconciler) identifyAffectedCollectors(
 
 	if !reflect.DeepEqual(oldConfig.ExcludedWorkerDeployments, newConfig.ExcludedWorkerDeployments) {
 		affectedCollectors[collector.WorkerDeployment.String()] = true
+	}
+
+	if !reflect.DeepEqual(oldConfig.ExcludedCronWorkflows, newConfig.ExcludedCronWorkflows) {
+		affectedCollectors[collector.CronWorkflow.String()] = true
+		affectedCollectors[collector.ArgoWorkflow.String()] = true
 	}
 
 	if !reflect.DeepEqual(
@@ -2006,6 +2025,17 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				logger,
 				r.TelemetryLogger,
 			)
+		case "external_resource":
+			replacedCollector = collector.NewExternalResourceCollector(
+				r.DynamicClient,
+				r.DiscoveryClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedNamespaces,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
 		case "mig_parted_config":
 			replacedCollector = collector.NewMigPartedConfigCollector(
 				r.K8sClient,
@@ -2206,6 +2236,26 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				r.DynamicClient,
 				newConfig.TargetNamespaces,
 				newConfig.ExcludedWorkerDeployments,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
+		case collector.CronWorkflow.String():
+			replacedCollector = collector.NewCronWorkflowCollector(
+				r.DynamicClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedCronWorkflows,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			)
+		case collector.ArgoWorkflow.String():
+			replacedCollector = collector.NewArgoWorkflowCollector(
+				r.DynamicClient,
+				newConfig.TargetNamespaces,
+				newConfig.ExcludedCronWorkflows,
 				collector.DefaultMaxBatchSize,
 				collector.DefaultMaxBatchTime,
 				logger,
@@ -3957,6 +4007,54 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 			},
 		},
 		{
+			// factory is set: the Argo Workflows CRDs can be installed after zxporter.
+			collector: collector.NewCronWorkflowCollector(
+				r.DynamicClient,
+				config.TargetNamespaces,
+				config.ExcludedCronWorkflows,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.CronWorkflow,
+			factory: func() collector.ResourceCollector {
+				return collector.NewCronWorkflowCollector(
+					r.DynamicClient,
+					config.TargetNamespaces,
+					config.ExcludedCronWorkflows,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		{
+			// factory is set: the Argo Workflows CRDs can be installed after zxporter.
+			collector: collector.NewArgoWorkflowCollector(
+				r.DynamicClient,
+				config.TargetNamespaces,
+				config.ExcludedCronWorkflows,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.ArgoWorkflow,
+			factory: func() collector.ResourceCollector {
+				return collector.NewArgoWorkflowCollector(
+					r.DynamicClient,
+					config.TargetNamespaces,
+					config.ExcludedCronWorkflows,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		{
 			// factory is set: Argo CD is frequently installed after zxporter, so
 			// the CRD can be absent at startup and appear later.
 			collector: collector.NewArgoCDApplicationCollector(
@@ -4239,6 +4337,31 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 				return collector.NewGatekeeperConstraintCollector(
 					r.DynamicClient,
 					r.DiscoveryClient,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			},
+		},
+		{
+			collector: collector.NewExternalResourceCollector(
+				r.DynamicClient,
+				r.DiscoveryClient,
+				config.TargetNamespaces,
+				config.ExcludedNamespaces,
+				collector.DefaultMaxBatchSize,
+				collector.DefaultMaxBatchTime,
+				logger,
+				r.TelemetryLogger,
+			),
+			name: collector.ExternalResource,
+			factory: func() collector.ResourceCollector {
+				return collector.NewExternalResourceCollector(
+					r.DynamicClient,
+					r.DiscoveryClient,
+					config.TargetNamespaces,
+					config.ExcludedNamespaces,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,
 					logger,
@@ -4863,6 +4986,17 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 					logger,
 					r.TelemetryLogger,
 				)
+			case "external_resource":
+				replacedCollector = collector.NewExternalResourceCollector(
+					r.DynamicClient,
+					r.DiscoveryClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedNamespaces,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
 			case "mig_parted_config":
 				replacedCollector = collector.NewMigPartedConfigCollector(
 					r.K8sClient,
@@ -5015,6 +5149,26 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 					r.DynamicClient,
 					newConfig.TargetNamespaces,
 					newConfig.ExcludedWorkerDeployments,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			case collector.CronWorkflow.String():
+				replacedCollector = collector.NewCronWorkflowCollector(
+					r.DynamicClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedCronWorkflows,
+					collector.DefaultMaxBatchSize,
+					collector.DefaultMaxBatchTime,
+					logger,
+					r.TelemetryLogger,
+				)
+			case collector.ArgoWorkflow.String():
+				replacedCollector = collector.NewArgoWorkflowCollector(
+					r.DynamicClient,
+					newConfig.TargetNamespaces,
+					newConfig.ExcludedCronWorkflows,
 					collector.DefaultMaxBatchSize,
 					collector.DefaultMaxBatchTime,
 					logger,

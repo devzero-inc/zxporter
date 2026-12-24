@@ -62,6 +62,8 @@ rules:
     - argoproj.io
   resources:
     - rollouts
+    - workflows
+    - cronworkflows
   verbs:
     - get
 - apiGroups:

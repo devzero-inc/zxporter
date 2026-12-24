@@ -37,10 +37,14 @@ namespaces, events, endpoints, services, service accounts, PVs, PVCs, quotas,
 limit ranges, replication controllers), apps, batch, networking, storage,
 autoscaling, policy, RBAC objects, CRDs, RuntimeClasses, `metrics.k8s.io`,
 `collectionpolicies.devzero.io`, and the optional third-party CRDs (Karpenter,
-KEDA, Argo, Flux, Flagger, Kyverno (`kyverno.io` and the CEL policy kinds in
+KEDA, Argo (Rollouts, Workflows, CD), Flux, Flagger, Kyverno (`kyverno.io` and the CEL policy kinds in
 `policies.kyverno.io`), Policy Reports, Gatekeeper, Kubeflow,
 Volcano, Spark, CloudNativePG, Cursor worker pools (`workers.cursor.com`),
-Datadog, DevZero's `dakr.devzero.io`). A rule for a CRD that is not installed
+Datadog, DevZero's `dakr.devzero.io`), and every kind in a short list of
+optional API groups (`externalResourceGroups` in
+`collector/external_resource_collector.go`), which are stored without being
+interpreted; environment variables, JSON patch values, values under
+credential-named keys and the user and password of URLs are removed first. A rule for a CRD that is not installed
 matches nothing. Plus these narrower grants:
 
 | Grant | Why | Code |
