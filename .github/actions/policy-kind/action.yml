@@ -12,6 +12,8 @@ description: |
       interval. The spec creates a ConstraintTemplate, waits for the
       generated constraint CRD, creates a warn constraint, and asserts the
       collectors see the template and the constraint with audit violations.
+    - Argo Workflows: only its CRDs. The spec creates a CronWorkflow and a run
+      it owns, and asserts what the collectors send for each.
     - mig-parted: a plain ConfigMap fixture (the GPU operator itself is not
       required to validate ConfigMap collection and parsing).
 
@@ -103,6 +105,18 @@ runs:
         kubectl wait --for=condition=Established --timeout=60s \
           crd/validatingpolicies.policies.kyverno.io \
           crd/namespacedvalidatingpolicies.policies.kyverno.io
+
+    - name: Apply Argo Workflows CRDs
+      shell: bash
+      run: |
+        # Only the two kinds the collectors read. No Argo controller runs.
+        ARGO_WORKFLOWS_REF=v3.7.4
+        base="https://raw.githubusercontent.com/argoproj/argo-workflows/${ARGO_WORKFLOWS_REF}/manifests/base/crds/minimal"
+        for kind in cronworkflows workflows; do
+          kubectl apply --server-side -f "${base}/argoproj.io_${kind}.yaml"
+        done
+        kubectl wait --for=condition=Established --timeout=60s \
+          crd/cronworkflows.argoproj.io crd/workflows.argoproj.io
 
     - name: Install Gatekeeper
       shell: bash

@@ -401,6 +401,19 @@ rules:
   - list
   - watch
 - apiGroups:
+  - analysis.scaleops.sh
+  - autoscaling.cast.ai
+  - castware.cast.ai
+  - live.cast.ai
+  - perfectscale.io
+  - pod-mutations.cast.ai
+  resources:
+  - '*'
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - autoscaling
   resources:
   - horizontalpodautoscalers
@@ -578,6 +591,15 @@ rules:
   - workers.cursor.com
   resources:
   - workerdeployments
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - argoproj.io
+  resources:
+  - cronworkflows
+  - workflows
   verbs:
   - get
   - list

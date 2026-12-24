@@ -459,6 +459,19 @@ func (c *RealDakrClient) SendResourceBatch(
 	resourceItems := make([]*gen.ResourceItem, 0, len(resources))
 
 	for _, resource := range resources {
+		// A collector that built the final JSON itself, env vars already removed,
+		// has it sent unchanged.
+		if raw, ok := resource.Object.(json.RawMessage); ok {
+			resourceItems = append(resourceItems, &gen.ResourceItem{
+				Key:          resource.Key,
+				Timestamp:    timestamppb.New(resource.Timestamp),
+				EventType:    resource.EventType.ProtoType(),
+				DataBytes:    raw,
+				ResourceType: resource.ResourceType.ProtoType(),
+			})
+			continue
+		}
+
 		// Convert resource data to structpb for protobuf serialization
 		data, err := c.toStructpb(resource.Object, resource.StripEnvVars)
 		if err != nil {

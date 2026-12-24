@@ -25,6 +25,8 @@ func AllResourceTypes() []ResourceType {
 		FlaggerCanary, FlaggerMetricTemplate, FlaggerAlertProvider,
 		RuntimeClass,
 		WorkerDeployment,
+		ExternalResource,
+		CronWorkflow, ArgoWorkflow,
 	}
 }
 
@@ -231,6 +233,12 @@ type ExcludedCNPGCluster struct {
 
 	// Name is the CNPG cluster's name
 	Name string `json:"name"`
+}
+
+// ExcludedCronWorkflow identifies an Argo CronWorkflow to exclude, with its runs
+type ExcludedCronWorkflow struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // ExcludedWorkerDeployment identifies a Cursor WorkerDeployment to exclude

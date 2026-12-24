@@ -1405,6 +1405,11 @@ func deriveMemoryCacheSplit(workingSet, usage, cache uint64) (active, inactive i
 	return active, inactive
 }
 
+func isArgoWorkflow(ref *metav1.OwnerReference) bool {
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && ref.Kind == argoWorkflowKind && gv.Group == argoWorkflowsGroup
+}
+
 func isCursorWorkerDeployment(ref *metav1.OwnerReference) bool {
 	if ref.Kind != workerDeploymentKind {
 		return false
@@ -1444,6 +1449,12 @@ func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, s
 	// WorkerDeployment kind, so match the group too.
 	if isCursorWorkerDeployment(controllerRef) {
 		return workerDeploymentKind, controllerRef.Name
+	}
+
+	// A run of an Argo Workflow. The backend holds the runs, so it is the one to
+	// name the CronWorkflow and the step.
+	if isArgoWorkflow(controllerRef) {
+		return argoWorkflowKind, controllerRef.Name
 	}
 
 	// 2. ReplicaSet Owner (Deployment or Rollout)
