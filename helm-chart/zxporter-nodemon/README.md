@@ -85,6 +85,7 @@ Kubernetes: `>=1.31.0-0`
 | nodemon.affinity | string | `nil` | optional pod affinity/anti-affinity. Leave empty so nodemon schedules on EVERY node (it is the sole source of node/container metrics). Only set this if you intentionally want to restrict where nodemon runs. NOTE: this is no longer GPU-gated on GCP — DCGM/GPU metrics are handled by the dcgm-exporter sidecar, which idles gracefully on non-GPU nodes. The chart always ANDs `eks.amazonaws.com/compute-type NotIn [fargate]` into every required node selector term, yours included: EKS Fargate cannot run DaemonSet or hostPID pods. |
 | nodemon.config | object | `{}` |  |
 | nodemon.goMaxProcs | int | `2` |  |
+| nodemon.logLevel | string | `"info"` | Log level of the nodemon container: debug, info, warn or error. debug adds several lines per Java process every 30 seconds. |
 | nodemon.port | int | `6061` |  |
 | nodemon.rbac.clusterWide | bool | `true` |  |
 | nodemon.resources.limits.memory | string | `"256Mi"` |  |

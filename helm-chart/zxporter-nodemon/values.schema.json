@@ -53,6 +53,7 @@
           "properties": {}
         },
         "goMaxProcs": {},
+        "logLevel": {},
         "resources": {
           "properties": {
             "limits": {

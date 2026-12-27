@@ -35,7 +35,7 @@ func TestGlobalClusterIdentity(t *testing.T) {
 	}{
 		{"neither: built-in dakr", nil, "test-cluster", "https://dakr.devzero.io"},
 		{"global only: global", charttest.Set("zxporter.kubeContextName=", "global.clusterName=umbrella", "global.dakrUrl="+global), "umbrella", global},
-		{"component only: component", charttest.Set("zxporter.dakrUrl="+own), "test-cluster", own},
+		{"component only: component", charttest.Set("zxporter.dakrUrl=" + own), "test-cluster", own},
 		{"both: component", charttest.Set("global.clusterName=umbrella", "zxporter.dakrUrl="+own, "global.dakrUrl="+global), "test-cluster", own},
 		{"empty globals: chart values", charttest.Set("global.clusterName=", "global.dakrUrl="), "test-cluster", "https://dakr.devzero.io"},
 		{"empty component: global", charttest.Set("zxporter.dakrUrl=", "global.dakrUrl="+global), "test-cluster", global},

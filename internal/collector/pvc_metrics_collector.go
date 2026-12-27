@@ -273,9 +273,24 @@ func (c *PersistentVolumeClaimMetricsCollector) collectAllPVCMetrics(ctx context
 	// (namespace, pvcName) for O(1) lookup below. Previously this was
 	// fetched fresh inside getFilesystemUsage on every single PVC below,
 	// multiplying nodemon request volume by the PVC count — see #9429.
-	allPVCMetrics, pvcMetricsErr := c.nodemonClient.FetchAllPVCMetrics(ctx)
+	allPVCMetrics, failedNodes, pvcMetricsErr := c.nodemonClient.FetchAllPVCMetrics(ctx)
 	if pvcMetricsErr != nil {
 		c.logger.Error(pvcMetricsErr, "Failed to fetch PVC metrics from nodemon; all PVCs in this cycle will report unavailable stats")
+	}
+	// Warned once per cycle, not per PVC: which PVCs the failed nodes mount is
+	// unknown, and most absent ones are simply not mounted.
+	if len(failedNodes) > 0 && c.telemetryLogger != nil {
+		c.telemetryLogger.Report(
+			gen.LogLevel_LOG_LEVEL_WARN,
+			"PVCMetricsCollector",
+			"Some nodes did not return PVC metrics",
+			nil,
+			map[string]string{
+				"failed_nodes":     fmt.Sprintf("%d", len(failedNodes)),
+				"error_type":       "nodemon_pvc_partial_fetch",
+				"zxporter_version": version.Get().String(),
+			},
+		)
 	}
 	pvcMetricsIndex := indexPVCMetricsByNamespacedName(allPVCMetrics)
 
@@ -304,7 +319,7 @@ func (c *PersistentVolumeClaimMetricsCollector) collectAllPVCMetrics(ctx context
 		}
 
 		// Process the PVC metrics
-		snapshot, err := c.processPVCMetrics(pvc, pvcMetricsIndex, pvcMetricsErr)
+		snapshot, err := c.processPVCMetrics(pvc, pvcMetricsIndex, len(failedNodes), pvcMetricsErr)
 		if err != nil {
 			errorCount++
 			c.logger.Error(err, "Failed to process PVC metrics (continuing with next PVC)",
@@ -356,11 +371,13 @@ func (c *PersistentVolumeClaimMetricsCollector) collectAllPVCMetrics(ctx context
 // processPVCMetrics processes metrics for a single PVC, looking its usage up
 // in pvcMetricsIndex (the whole sweep's single FetchAllPVCMetrics result,
 // fetched once by the caller) rather than fetching from nodemon itself.
-// fetchErr is the error (if any) from that shared fetch.
+// failedNodes is how many nodes that fetch got no answer from, and fetchErr the
+// error (if any) that failed it as a whole.
 // Returns the snapshot and an error if metrics collection fails
 func (c *PersistentVolumeClaimMetricsCollector) processPVCMetrics(
 	pvc *corev1.PersistentVolumeClaim,
 	pvcMetricsIndex map[types.NamespacedName]UnifiedPVCMetric,
+	failedNodes int,
 	fetchErr error,
 ) (*PersistentVolumeClaimMetricsSnapshot, error) {
 	c.logger.V(1).Info("Processing PVC metrics",
@@ -452,7 +469,11 @@ func (c *PersistentVolumeClaimMetricsCollector) processPVCMetrics(
 			"usedBytes", usage.UsedBytes,
 			"capacityBytes", usage.CapacityBytes,
 			"utilizationPct", metricsSnapshot.UtilizationPct)
+	} else if failedNodes > 0 {
+		// One of the failed nodes may mount this PVC.
+		metricsSnapshot.UnavailableReason = fmt.Sprintf("nodemon_query_failed: no answer from %d node(s)", failedNodes)
 	} else {
+		// Not logged per PVC: the cycle summary carries the count.
 		metricsSnapshot.UnavailableReason = "no_metrics_available"
 	}
 
@@ -474,6 +495,10 @@ type filesystemUsage struct {
 // the whole sweep's single FetchAllPVCMetrics result. fetchErr is that
 // fetch's error, if any — propagated here so every PVC in the cycle reports
 // it consistently, same as when each PVC fetched independently.
+//
+// A nil usage with a nil error means no node reported this PVC. That is normal,
+// not a failure: kubelet only reports volumes a running pod mounts, and some
+// CSI drivers (EFS by default, S3) report no usage at all.
 func (c *PersistentVolumeClaimMetricsCollector) getFilesystemUsage(
 	pvc *corev1.PersistentVolumeClaim,
 	pvcMetricsIndex map[types.NamespacedName]UnifiedPVCMetric,
@@ -485,7 +510,7 @@ func (c *PersistentVolumeClaimMetricsCollector) getFilesystemUsage(
 
 	m, ok := pvcMetricsIndex[types.NamespacedName{Namespace: pvc.Namespace, Name: pvc.Name}]
 	if !ok {
-		return nil, fmt.Errorf("no nodemon metrics found for PVC %s/%s", pvc.Namespace, pvc.Name)
+		return nil, nil
 	}
 
 	return &filesystemUsage{

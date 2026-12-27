@@ -2,13 +2,16 @@ package nodemon
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,6 +153,54 @@ func TestBuildJVMMetrics_UnreadableHsperfdataFallsBackToFlagsOnly(t *testing.T) 
 	require.NotNil(t, metrics[0].FlagsExtracted.XmxBytes)
 	assert.Equal(t, int64(128)<<20, *metrics[0].FlagsExtracted.XmxBytes)
 	assert.Zero(t, metrics[0].HeapMaxSizeBytes)
+}
+
+// Both collectors run every 30s on every node, so an info line per process here
+// is millions of lines a day on a Java-heavy cluster.
+func TestJVMCollector_Collect_LogsNothingAtInfoForAReadableJVM(t *testing.T) {
+	// A valid hsperfdata file with one counter, java.ci.totalTime = 1.
+	const name = "java.ci.totalTime\x00"
+	data := make([]byte, 32+20+20+8)
+	binary.BigEndian.PutUint32(data[0:], perfMagic)
+	binary.LittleEndian.PutUint32(data[24:], 32) // entry_offset
+	binary.LittleEndian.PutUint32(data[28:], 1)  // num_entries
+	entry := data[32:]
+	binary.LittleEndian.PutUint32(entry[0:], uint32(len(entry)))
+	binary.LittleEndian.PutUint32(entry[4:], 20) // name_offset
+	entry[12] = 'J'
+	binary.LittleEndian.PutUint32(entry[16:], 40) // data_offset
+	copy(entry[20:], name)
+	binary.LittleEndian.PutUint64(entry[40:], 1)
+	hsperf := filepath.Join(t.TempDir(), "1")
+	require.NoError(t, os.WriteFile(hsperf, data, 0o600))
+	for _, tc := range []struct {
+		name      string
+		verbosity int
+		wantLines bool
+	}{
+		{"info", 0, false},
+		{"debug", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lines []string
+			log := funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{Verbosity: tc.verbosity})
+			c := NewJVMCollector("node-1", &PodContainerIndex{containerMap: map[string]containerInfo{}}, log)
+			c.discover = func(string) ([]JavaProcess, error) {
+				return []JavaProcess{{ContainerID: "c0ffee", CmdLine: "java -jar app.jar", HsperfDataPath: hsperf}}, nil
+			}
+
+			c.Collect(context.Background())
+
+			metrics, err := c.QueryJVMMetrics(context.Background())
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			if tc.wantLines {
+				assert.NotEmpty(t, lines)
+			} else {
+				assert.Empty(t, lines)
+			}
+		})
+	}
 }
 
 // Two JVMs in one container, the flags-only one discovered first (here from a

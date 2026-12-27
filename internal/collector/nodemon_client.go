@@ -640,19 +640,21 @@ func (c *NodemonClient) fetchPVCMetrics(
 }
 
 // FetchAllPVCMetrics fetches PVC metrics from all discovered nodemon pods,
-// merging the results into a single slice.
-func (c *NodemonClient) FetchAllPVCMetrics(ctx context.Context) ([]UnifiedPVCMetric, error) {
+// merging the results into a single slice. The second result holds the nodes
+// that did not answer; the PVCs they mount may be missing from the first.
+func (c *NodemonClient) FetchAllPVCMetrics(ctx context.Context) ([]UnifiedPVCMetric, map[string]struct{}, error) {
 	nodeToIP, err := c.refreshCache(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(nodeToIP) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	results := fetchAllNodesConcurrently(ctx, c, nodeToIP, c.fetchPVCMetrics)
 
 	var allMetrics []UnifiedPVCMetric
+	failedNodes := make(map[string]struct{})
 	for _, r := range results {
 		if r.err != nil {
 			c.log.Error(
@@ -661,12 +663,13 @@ func (c *NodemonClient) FetchAllPVCMetrics(ctx context.Context) ([]UnifiedPVCMet
 				"node", r.nodeName,
 				"podIP", r.podIP,
 			)
+			failedNodes[r.nodeName] = struct{}{}
 			continue
 		}
 		allMetrics = append(allMetrics, r.value...)
 	}
 
-	return allMetrics, nil
+	return allMetrics, failedNodes, nil
 }
 
 // IndexByContainer indexes GPU metrics by (pod, container, namespace) for O(1) lookup.
