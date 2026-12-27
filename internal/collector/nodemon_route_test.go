@@ -242,7 +242,7 @@ func TestNodemonClient_EveryFetchUsesTheProxyWhenThePodIPIsBlocked(t *testing.T)
 		fetch func(t *testing.T, c *NodemonClient)
 	}{
 		{name: "PVC metrics", fetch: func(t *testing.T, c *NodemonClient) {
-			got, err := c.FetchAllPVCMetrics(t.Context())
+			got, _, err := c.FetchAllPVCMetrics(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, []UnifiedPVCMetric{{Namespace: "ns", PVCName: "data", UsedBytes: 5}}, got)
 		}},

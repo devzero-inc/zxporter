@@ -103,9 +103,8 @@ func main() {
 		"The address the pprof endpoint binds to (serves /debug/pprof/*). "+
 			"Defaults to localhost so it is only reachable via `kubectl port-forward`. "+
 			"Set to empty to disable.")
-	opts := zap.Options{
-		Development: true,
-	}
+	// Production logging: JSON at info. --zap-log-level and --zap-devel override it.
+	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 

@@ -72,10 +72,10 @@ func (h *jvmMetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Non-verbose log so we can see where requests stall.
-	h.log.Info("JVMMetrics request start", "path", r.URL.Path, "rawQuery", r.URL.RawQuery)
+	// At debug level, so a stalled request can be traced when needed.
+	h.log.V(1).Info("JVMMetrics request start", "path", r.URL.Path, "rawQuery", r.URL.RawQuery)
 	defer func() {
-		h.log.Info("JVMMetrics request end", "took", time.Since(start).String())
+		h.log.V(1).Info("JVMMetrics request end", "took", time.Since(start).String())
 	}()
 
 	filter := jvmMetricsFilter{

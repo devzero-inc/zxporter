@@ -124,7 +124,7 @@ func (c *JVMCollector) collect(ctx context.Context) ([]JVMMetric, error) {
 	if err != nil {
 		return nil, fmt.Errorf("discovering java processes: %w", err)
 	}
-	c.log.Info("Discovered java processes", "count", len(procs), "took", time.Since(start).String())
+	c.log.V(1).Info("Discovered java processes", "count", len(procs), "took", time.Since(start).String())
 
 	return c.build(ctx, procs, c.index, c.nodeName, c.log)
 }
@@ -153,9 +153,9 @@ func buildJVMMetrics(ctx context.Context, procs []JavaProcess, index *PodContain
 			continue
 		}
 
-		log.Info("Reading hsperfdata", "pid", proc.PidHost, "path", proc.HsperfDataPath)
+		log.V(1).Info("Reading hsperfdata", "pid", proc.PidHost, "path", proc.HsperfDataPath)
 		if st, err := os.Stat(proc.HsperfDataPath); err == nil {
-			log.Info("hsperfdata stat", "pid", proc.PidHost, "sizeBytes", st.Size())
+			log.V(1).Info("hsperfdata stat", "pid", proc.PidHost, "sizeBytes", st.Size())
 		} else {
 			log.Error(err, "hsperfdata stat failed", "pid", proc.PidHost, "path", proc.HsperfDataPath)
 		}
@@ -167,11 +167,11 @@ func buildJVMMetrics(ctx context.Context, procs []JavaProcess, index *PodContain
 			metrics = append(metrics, buildFlagsOnlyJVMMetric(proc, info, nodeName))
 			continue
 		}
-		log.Info("Read hsperfdata", "pid", proc.PidHost, "counters", len(counters), "took", time.Since(readStart).String())
+		log.V(1).Info("Read hsperfdata", "pid", proc.PidHost, "counters", len(counters), "took", time.Since(readStart).String())
 
 		metrics = append(metrics, buildJVMMetric(counters, proc, info, nodeName))
 	}
-	log.Info("Built JVM metrics", "count", len(metrics), "took", time.Since(start).String())
+	log.V(1).Info("Built JVM metrics", "count", len(metrics), "took", time.Since(start).String())
 
 	return heapFirst(metrics), nil
 }

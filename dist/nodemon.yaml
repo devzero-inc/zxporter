@@ -6,10 +6,10 @@ metadata:
   name: zxporter-nodemon
   namespace: devzero-system
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -96,10 +96,10 @@ kind: ClusterRole
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -151,10 +151,10 @@ kind: ClusterRoleBinding
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -176,10 +176,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
 spec:
   updateStrategy:
@@ -300,6 +300,8 @@ spec:
             # core count, inflating baseline memory. nodemon's work is light.
             - name: "GOMAXPROCS"
               value: "2"
+            - name: "LOG_LEVEL"
+              value: "info"
             - name: "RUNTIME_METRICS_ENABLED"
               value: "true"
             - name: "CGROUP_METRICS_ENABLED"
@@ -326,10 +328,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
@@ -450,6 +452,8 @@ spec:
             # core count, inflating baseline memory. nodemon's work is light.
             - name: "GOMAXPROCS"
               value: "2"
+            - name: "LOG_LEVEL"
+              value: "info"
             - name: "RUNTIME_METRICS_ENABLED"
               value: "true"
             - name: "CGROUP_METRICS_ENABLED"
@@ -533,10 +537,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.16
+    helm.sh/chart: zxporter-nodemon-0.3.17
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
-    app.kubernetes.io/version: "0.3.16"
+    app.kubernetes.io/version: "0.3.17"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
@@ -720,6 +724,8 @@ spec:
             # core count, inflating baseline memory. nodemon's work is light.
             - name: "GOMAXPROCS"
               value: "2"
+            - name: "LOG_LEVEL"
+              value: "info"
             - name: "RUNTIME_METRICS_ENABLED"
               value: "true"
             - name: "CGROUP_METRICS_ENABLED"

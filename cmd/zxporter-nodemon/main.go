@@ -24,6 +24,7 @@ import (
 	"github.com/devzero-inc/zxporter/internal/version"
 	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -35,7 +36,11 @@ func main() {
 	flag.Parse()
 
 	// Initialize Logger
-	zapLog, _ := zap.NewProduction()
+	zapLog, err := newZapLogger(os.Getenv("LOG_LEVEL"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to build logger: %v\n", err)
+		os.Exit(1)
+	}
 	logger := zapr.NewLogger(zapLog)
 
 	versionInfo := version.Get()
@@ -312,6 +317,28 @@ func getKubeConfig() (*rest.Config, error) {
 		return config, nil
 	}
 	return clientcmd.BuildConfigFromFlags("", clientcmd.RecommendedHomeFile)
+}
+
+// newZapLogger builds the production (JSON) logger at level: debug, info, warn
+// or error. Empty means info. An unknown level also means info, with a warning,
+// so a typo in the chart value cannot stop node metrics.
+func newZapLogger(level string) (*zap.Logger, error) {
+	cfg := zap.NewProductionConfig()
+	var parseErr error
+	if level != "" {
+		var parsed zapcore.Level
+		if parsed, parseErr = zapcore.ParseLevel(level); parseErr == nil {
+			cfg.Level = zap.NewAtomicLevelAt(parsed)
+		}
+	}
+	logger, err := cfg.Build()
+	if err != nil {
+		return nil, err
+	}
+	if parseErr != nil {
+		logger.Warn("Invalid LOG_LEVEL, using info", zap.String("value", level), zap.Error(parseErr))
+	}
+	return logger, nil
 }
 
 func envString(key, defaultValue string) string {

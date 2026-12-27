@@ -65,6 +65,8 @@ spec:
             - --leader-elect
             - --mpa-server-port=50051
             - --health-probe-bind-address=:8081
+            # Same default as the Helm chart's zxporter.logLevel.
+            - --zap-log-level=error
           image: controller:latest
           name: manager
           ports:

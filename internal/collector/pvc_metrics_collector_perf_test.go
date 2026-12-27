@@ -3,6 +3,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -197,6 +198,81 @@ func TestCollectAllPVCMetrics_PerfUnderLatency_KnownRegression_PVCFetchPerPVC(t 
 			"this scales with PVC count instead of being bounded by node count, meaning "+
 			"FetchAllPVCMetrics is being re-invoked once per PVC instead of once per sweep",
 		got, numPVCs, numNodes)
+}
+
+// A bound PVC no pod mounts is absent from every node's report. That is normal,
+// so it must not be reported as a nodemon failure; a failed fetch still must.
+func TestProcessPVCMetrics_MissingPVCIsNotAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fetchErr   error
+		wantReason string
+		wantWarns  int
+	}{
+		{"no node reports the PVC", nil, "no_metrics_available", 0},
+		{"the nodemon fetch failed", errors.New("boom"),
+			"nodemon_query_failed: fetching PVC metrics from nodemon: boom", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := testPVC("ns1", "idle", "pv-idle", 1<<30)
+			informerFactory, stop := newSyncedPVCInformerFactory(t, pvc)
+			defer close(stop)
+			telemetry := &fakeTelemetryLogger{}
+			c := &PersistentVolumeClaimMetricsCollector{
+				informerFactory: informerFactory,
+				batchChan:       make(chan CollectedResource, 1),
+				logger:          logr.Discard(),
+				telemetryLogger: telemetry,
+			}
+
+			snapshot, err := c.processPVCMetrics(pvc, map[types.NamespacedName]UnifiedPVCMetric{}, 0, tc.fetchErr)
+
+			require.NoError(t, err)
+			require.False(t, snapshot.StatsAvailable)
+			require.Equal(t, tc.wantReason, snapshot.UnavailableReason)
+			require.Len(t, telemetry.reports, tc.wantWarns)
+			require.Len(t, c.batchChan, 1)
+		})
+	}
+}
+
+// One node not answering must be visible without a warning per PVC, and must not
+// cost the PVCs other nodes reported their stats.
+func TestCollectAllPVCMetrics_OneNodeFailsWarnsOnceAndKeepsTheRest(t *testing.T) {
+	informerFactory, stop := newSyncedPVCInformerFactory(t,
+		testPVC("ns1", "reported", "pv-1", 1<<30), testPVC("ns1", "absent-1", "pv-2", 1<<30), testPVC("ns1", "absent-2", "pv-3", 1<<30))
+	defer close(stop)
+	telemetry := &fakeTelemetryLogger{}
+	c := &PersistentVolumeClaimMetricsCollector{
+		nodemonClient: &NodemonClient{
+			port: 80,
+			httpClient: &http.Client{Transport: &pvcNodemonRoundTripper{perNode: map[string][]UnifiedPVCMetric{
+				"node-ok": {{Namespace: "ns1", PVCName: "reported", UsedBytes: 5, CapacityBytes: 10}},
+			}}},
+			log:           logr.Discard(),
+			nodeToIP:      map[string]string{"node-ok": "node-ok", "node-down": "node-down"},
+			lastRefreshed: time.Now(),
+		},
+		informerFactory: informerFactory,
+		batchChan:       make(chan CollectedResource, 3),
+		excludedPVCs:    map[types.NamespacedName]bool{},
+		logger:          logr.Discard(),
+		telemetryLogger: telemetry,
+	}
+
+	c.collectAllPVCMetrics(context.Background())
+
+	close(c.batchChan)
+	reasons := map[string]string{}
+	for res := range c.batchChan {
+		snapshot, ok := res.Object.(*PersistentVolumeClaimMetricsSnapshot)
+		require.True(t, ok)
+		reasons[snapshot.PvcName] = snapshot.UnavailableReason
+	}
+	const failed = "nodemon_query_failed: no answer from 1 node(s)"
+	require.Equal(t, map[string]string{"reported": "", "absent-1": failed, "absent-2": failed}, reasons)
+	require.Len(t, telemetry.reportsWithErrorType("nodemon_pvc_partial_fetch"), 1)
+	require.Empty(t, telemetry.reportsWithErrorType("nodemon_pvc_query_failed"))
 }
 
 // TestIndexPVCMetricsByNamespacedName_FirstOccurrenceWins guards against a

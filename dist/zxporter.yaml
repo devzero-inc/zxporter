@@ -864,6 +864,7 @@ spec:
         - --leader-elect
         - --mpa-server-port=50051
         - --health-probe-bind-address=:8081
+        - --zap-log-level=error
         env:
         - name: POD_NAMESPACE
           valueFrom:

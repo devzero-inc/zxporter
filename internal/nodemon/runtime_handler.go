@@ -61,9 +61,9 @@ func (h *runtimeMetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	h.log.Info("RuntimeMetrics request start", "path", r.URL.Path, "rawQuery", r.URL.RawQuery)
+	h.log.V(1).Info("RuntimeMetrics request start", "path", r.URL.Path, "rawQuery", r.URL.RawQuery)
 	defer func() {
-		h.log.Info("RuntimeMetrics request end", "took", time.Since(start).String())
+		h.log.V(1).Info("RuntimeMetrics request end", "took", time.Since(start).String())
 	}()
 
 	jvmFilter := jvmMetricsFilter{

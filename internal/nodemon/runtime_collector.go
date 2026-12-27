@@ -268,7 +268,7 @@ func (c *RuntimeCollector) collect(ctx context.Context) (RuntimeMetrics, error) 
 	if err != nil {
 		return RuntimeMetrics{}, fmt.Errorf("discovering runtime processes: %w", err)
 	}
-	c.log.Info("Discovered runtime processes",
+	c.log.V(1).Info("Discovered runtime processes",
 		"java", len(javaProcs), "other", len(runtimeProcs),
 		"took", time.Since(start).String())
 

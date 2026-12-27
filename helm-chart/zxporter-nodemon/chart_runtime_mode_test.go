@@ -61,6 +61,31 @@ func TestRuntimeMetricsModes(t *testing.T) {
 	}
 }
 
+func TestLogLevelReachesNodemon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"info by default", nil, "info"},
+		{"set by the user", charttest.Set("nodemon.logLevel=error"), "error"},
+		{"info when a reused release has no value", charttest.Set("nodemon.logLevel=null"), "info"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			templates := charttest.PodTemplates(charttest.Objects(t, charttest.Render(t, platformSpec, tc.args...)), true)
+			if len(templates) == 0 {
+				t.Fatal("no pod templates rendered")
+			}
+			for name, tmpl := range templates {
+				spec, _ := tmpl["spec"].(map[string]any)
+				if got := env(container(spec, "zxporter-nodemon"), "LOG_LEVEL"); got != tc.want {
+					t.Errorf("%s: LOG_LEVEL = %q, want %q", name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeMetricsRunAsRootMustBeBoolean(t *testing.T) {
 	if _, err := charttest.TryRender(t, platformSpec, "--set", "runtimeMetrics.runAsRoot=yes"); err == nil {
 		t.Fatal("want a schema error for a non-boolean runtimeMetrics.runAsRoot")

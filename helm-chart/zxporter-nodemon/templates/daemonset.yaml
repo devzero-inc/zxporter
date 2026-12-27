@@ -393,6 +393,8 @@ spec:
             # core count, inflating baseline memory. nodemon's work is light.
             - name: "GOMAXPROCS"
               value: {{ $.Values.nodemon.goMaxProcs | default 2 | quote }}
+            - name: "LOG_LEVEL"
+              value: {{ $.Values.nodemon.logLevel | default "info" | quote }}
             - name: "RUNTIME_METRICS_ENABLED"
               value: {{ $runtimeMetricsEnabled | quote }}
             - name: "CGROUP_METRICS_ENABLED"
