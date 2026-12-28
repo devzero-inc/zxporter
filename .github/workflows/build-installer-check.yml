@@ -6,7 +6,8 @@ on:
       - '**.md'
       - 'docs/**'
       - 'LICENSE'
-      - 'helm-chart/**'
+      # helm-chart/** is not ignored: build-installer renders the nodemon chart
+      # into dist/, so a chart change can leave the bundles stale.
   workflow_dispatch:
 
 jobs:
