@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	batchlisters "k8s.io/client-go/listers/batch/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
@@ -1094,4 +1095,188 @@ func TestPodCollector_DatesAFinalKillByWhenItFinishedOnEveryPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A pod's health events are recorded under the workload its live metrics are
+// (cronJobOfJobPod): a CronJob run's pod under its CronJob, so the CronJob's
+// health shows the kills of its runs. A plain Job, and every other owner, keep
+// the name getWorkloadInfo gives them. The pod keeps its own name.
+func TestPodCollector_RecordsHealthEventsUnderTheWorkloadItsMetricsUse(t *testing.T) {
+	isController := true
+	cronRun := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "heavy-cron-29974140", Namespace: "ns", UID: "job-cron",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "CronJob", Name: "heavy-cron", UID: "cj-uid", Controller: &isController,
+		}},
+	}}
+	plain := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "migrate-7", Namespace: "ns", UID: "job-plain"}}
+	client := fake.NewSimpleClientset(cronRun, plain)
+	factory := newJobOwnerInformerFactory(client, nil)
+	jobs := factory.Batch().V1().Jobs()
+	stop := make(chan struct{})
+	defer close(stop)
+	informer := jobs.Informer()
+	factory.Start(stop)
+	require.True(t, cache.WaitForCacheSync(stop, informer.HasSynced))
+
+	tests := []struct {
+		name     string
+		owner    metav1.OwnerReference
+		wantKind string
+		wantName string
+	}{
+		{
+			name:     "a CronJob run's pod is recorded under its CronJob",
+			owner:    metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: "heavy-cron-29974140", UID: "job-cron"},
+			wantKind: "CronJob", wantName: "heavy-cron",
+		},
+		{
+			name:     "a plain Job's pod stays under its Job",
+			owner:    metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: "migrate-7", UID: "job-plain"},
+			wantKind: "Job", wantName: "migrate-7",
+		},
+		{
+			name:     "a Deployment's pod stays under its Deployment",
+			owner:    metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-5d8f7c9b4", UID: "rs-uid"},
+			wantKind: "Deployment", wantName: "api",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			owner := tt.owner
+			owner.Controller = &isController
+			pod := func(cs corev1.ContainerStatus) *corev1.Pod {
+				return &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "run-pod-x7k2p", Namespace: "ns", UID: "pod-uid",
+						OwnerReferences: []metav1.OwnerReference{owner},
+					},
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyOnFailure,
+						Containers:    []corev1.Container{memoryLimited("app", "72Mi")},
+					},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{cs}},
+				}
+			}
+			running := pod(corev1.ContainerStatus{Name: "app", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})
+			// Restarted after an OOM kill and now backing off: one OOM event
+			// and one crash-loop event.
+			crashLooping := pod(corev1.ContainerStatus{
+				Name: "app", RestartCount: 1,
+				State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				LastTerminationState: corev1.ContainerState{Terminated: oomTerminated("c1")},
+			})
+			// Running and ready when first seen: one startup lifecycle event.
+			started := metav1.NewTime(time.Now().Add(-time.Minute))
+			ready := pod(corev1.ContainerStatus{
+				Name: "app", Ready: true,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: started}},
+			})
+			readyStart := metav1.NewTime(started.Add(-time.Minute))
+			ready.Status.StartTime = &readyStart
+			ready.Status.Conditions = []corev1.PodCondition{{
+				Type: corev1.ContainersReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(started.Add(time.Second)),
+			}}
+
+			c, batchChan := testPodCollector(client, nil)
+			c.jobLister = jobs.Lister()
+			c.handlePodUpdate(running, crashLooping)
+			c.snapshotStartupLifecycles(ready)
+			close(batchChan)
+
+			got := map[ResourceType][]map[string]interface{}{}
+			for r := range batchChan {
+				switch r.ResourceType {
+				case ContainerOOMEvent, ContainerCrashLoopEvent, ContainerStartupLifecycle:
+					got[r.ResourceType] = append(got[r.ResourceType], r.Object.(map[string]interface{}))
+				}
+			}
+			for _, rt := range []ResourceType{ContainerOOMEvent, ContainerCrashLoopEvent, ContainerStartupLifecycle} {
+				require.Len(t, got[rt], 1, rt.String())
+				event := got[rt][0]
+				assert.Equal(t, tt.wantKind, event["workload_kind"], rt.String())
+				assert.Equal(t, tt.wantName, event["workload_name"], rt.String())
+				assert.Equal(t, "run-pod-x7k2p", event["pod_name"], rt.String())
+			}
+		})
+	}
+}
+
+// A startup lifecycle whose entry was created before the Job cache held the
+// pod's Job is emitted under the CronJob once the cache does.
+func TestTrackStartupLifecycle_NamesTheCronJobOnceTheJobIsCached(t *testing.T) {
+	isController := true
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	c, batchChan := testPodCollector(fake.NewSimpleClientset(), nil)
+	c.jobLister = batchlisters.NewJobLister(indexer)
+
+	scheduledAt := time.Now().Add(-5 * time.Second)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "pod-uid", Name: "heavy-cron-29974140-x7k2p", Namespace: "ns",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: "heavy-cron-29974140", UID: "job-cron", Controller: &isController,
+			}},
+		},
+		Status: corev1.PodStatus{
+			Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(scheduledAt)}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	c.trackStartupLifecycle(nil, pod)
+
+	require.NoError(t, indexer.Add(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "heavy-cron-29974140", Namespace: "ns", UID: "job-cron",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "CronJob", Name: "heavy-cron", Controller: &isController,
+		}},
+	}}))
+	pod.Status.ContainerStatuses[0].Ready = true
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(scheduledAt.Add(2 * time.Second))},
+	}
+	c.trackStartupLifecycle(nil, pod)
+	close(batchChan)
+
+	var lifecycles []map[string]interface{}
+	for r := range batchChan {
+		if r.ResourceType == ContainerStartupLifecycle {
+			lifecycles = append(lifecycles, r.Object.(map[string]interface{}))
+		}
+	}
+	require.Len(t, lifecycles, 1)
+	assert.Equal(t, "CronJob", lifecycles[0]["workload_kind"])
+	assert.Equal(t, "heavy-cron", lifecycles[0]["workload_name"])
+}
+
+// Pod collection does not wait on a Job cache that cannot sync: Start returns
+// after jobCacheSyncTimeout, and a CronJob run's events keep its Job's name.
+func TestPodCollectorStart_CollectsPodsWhenTheJobCacheCannotSync(t *testing.T) {
+	prev := jobCacheSyncTimeout
+	jobCacheSyncTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { jobCacheSyncTimeout = prev })
+
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("list", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("jobs are forbidden")
+	})
+	c := NewPodCollector(client, nil, nil, 10, time.Second, logr.Discard(), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start blocked on the Job cache")
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	name, kind := c.workloadInfo(cronJobPod(corev1.ContainerState{}))
+	assert.Equal(t, "Job", kind)
+	assert.Equal(t, "heavy-cron-29959840", name)
 }

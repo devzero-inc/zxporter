@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	batchlisters "k8s.io/client-go/listers/batch/v1"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -48,6 +49,11 @@ type PodCollector struct {
 	client          kubernetes.Interface
 	informerFactory informers.SharedInformerFactory
 	podInformer     cache.SharedIndexInformer
+	// jobLister names a CronJob run's pod after its CronJob in the health
+	// events the pod sends (see workloadInfo). Its cache holds only each Job's
+	// name and owner references (see jobOwnerOnlyTransform).
+	jobLister       batchlisters.JobLister
+	jobInformer     cache.SharedIndexInformer
 	batchChan       chan CollectedResource   // Channel for individual resources -> input to batcher
 	resourceChan    chan []CollectedResource // Channel for batched resources -> output from batcher
 	batcher         *ResourcesBatcher
@@ -136,6 +142,18 @@ func (c *PodCollector) Start(ctx context.Context) error {
 	// Create pod informer
 	c.podInformer = c.informerFactory.Core().V1().Pods().Informer()
 
+	// Job informer for CronJob resolution (see startJobCache).
+	started := false
+	stopJobs := c.startJobCache(ctx)
+	defer func() {
+		if !started {
+			stopJobs()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Add event handlers
 	_, err := c.podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -190,6 +208,7 @@ func (c *PodCollector) Start(ctx context.Context) error {
 	// Start the batcher after the cache is synced
 	c.logger.Info("Starting resources batcher for pods")
 	c.batcher.start()
+	started = true
 
 	// Keep this goroutine alive until context cancellation or stop
 	stopCh := c.stopCh
@@ -529,6 +548,56 @@ func getWorkloadInfo(pod *corev1.Pod) (name, kind string) {
 	}
 }
 
+// jobCacheSyncTimeout bounds how long Start waits for the Job cache before it
+// collects pods without it.
+var jobCacheSyncTimeout = 30 * time.Second
+
+// startJobCache starts the owner-only Job cache workloadInfo names a CronJob
+// run's pod from, on its own factory so its transform applies to Jobs alone.
+// It waits for the cache to sync, so the pods the initial list hands over (and
+// the OOM kills they carry) are already named after their CronJob, but at most
+// jobCacheSyncTimeout or until ctx is done: pod collection does not depend on
+// it. Until the cache syncs, a CronJob run's events keep its Job's name, which
+// the backend also resolves to the CronJob. The cache stops with the
+// collector, when ctx is done, or when the returned function is called.
+func (c *PodCollector) startJobCache(ctx context.Context) (stop func()) {
+	jobFactory := newJobOwnerInformerFactory(c.client, c.namespaces)
+	c.jobInformer = jobFactory.Batch().V1().Jobs().Informer()
+	c.jobLister = jobFactory.Batch().V1().Jobs().Lister()
+
+	jobStop := make(chan struct{})
+	stop = sync.OnceFunc(func() { close(jobStop) })
+	collectorStop := c.stopCh
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-collectorStop:
+		case <-jobStop:
+		}
+		stop()
+	}()
+	jobFactory.Start(jobStop)
+
+	syncCtx, cancel := context.WithTimeout(ctx, jobCacheSyncTimeout)
+	defer cancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), c.jobInformer.HasSynced) && ctx.Err() == nil {
+		c.logger.Info("Job cache not synced yet, collecting pods without it; a CronJob run's events keep its Job's name until it syncs",
+			"timeout", jobCacheSyncTimeout)
+	}
+	return stop
+}
+
+// workloadInfo is the workload a pod's health events (OOM kills, crash loops,
+// startup lifecycles) are recorded under. A CronJob run's pod is named after
+// its CronJob, as its live metrics are (see cronJobOfJobPod); every other pod
+// keeps the name getWorkloadInfo gives it, a plain Job's included.
+func (c *PodCollector) workloadInfo(pod *corev1.Pod) (name, kind string) {
+	if name, ok := cronJobOfJobPod(c.jobLister, pod); ok {
+		return name, kindCronJob
+	}
+	return getWorkloadInfo(pod)
+}
+
 // getContainerResources returns the memory request and limit of a regular or
 // init container.
 func getContainerResources(pod *corev1.Pod, containerName string) (requestBytes, limitBytes int64) {
@@ -606,7 +675,7 @@ func (c *PodCollector) handleOOMKill(pod *corev1.Pod, kill containerOOMKill) {
 // emitContainerOOMEvent sends a structured OOM event through the batch channel.
 func (c *PodCollector) emitContainerOOMEvent(pod *corev1.Pod, kill containerOOMKill) {
 	status := kill.status
-	workloadName, workloadKind := getWorkloadInfo(pod)
+	workloadName, workloadKind := c.workloadInfo(pod)
 	requestBytes, limitBytes := getContainerResources(pod, status.Name)
 
 	exitCode := kill.terminated.ExitCode
@@ -712,7 +781,7 @@ func (c *PodCollector) publishOOMToMpaStream(pod *corev1.Pod, kill containerOOMK
 
 // emitContainerCrashLoopEvent sends a structured CrashLoopBackOff event through the batch channel.
 func (c *PodCollector) emitContainerCrashLoopEvent(pod *corev1.Pod, status corev1.ContainerStatus) {
-	workloadName, workloadKind := getWorkloadInfo(pod)
+	workloadName, workloadKind := c.workloadInfo(pod)
 
 	var lastTerminationReason string
 	var exitCode int32
@@ -788,7 +857,7 @@ func (c *PodCollector) trackStartupLifecycle(_, newPod *corev1.Pod) {
 			}
 
 			// New lifecycle entry — pod is in Pending or later phase
-			workloadName, workloadKind := getWorkloadInfo(newPod)
+			workloadName, workloadKind := c.workloadInfo(newPod)
 			entry = &startupLifecycleEntry{
 				namespace:     newPod.Namespace,
 				workloadName:  workloadName,
@@ -813,6 +882,13 @@ func (c *PodCollector) trackStartupLifecycle(_, newPod *corev1.Pod) {
 		}
 
 		entry.lastSeen = now
+
+		// The entry may have been created before the Job cache held the pod's
+		// Job: name it after its CronJob as soon as the cache can. A CronJob
+		// already resolved is kept, even once the Job is gone.
+		if entry.workloadKind == kindJob {
+			entry.workloadName, entry.workloadKind = c.workloadInfo(newPod)
+		}
 
 		// Track ContainerCreating phase
 		if newStatus.State.Waiting != nil && newStatus.State.Waiting.Reason == "ContainerCreating" &&
@@ -943,7 +1019,7 @@ func (c *PodCollector) snapshotStartupLifecycles(pod *corev1.Pod) {
 		}
 	}
 
-	workloadName, workloadKind := getWorkloadInfo(pod)
+	workloadName, workloadKind := c.workloadInfo(pod)
 	pendingAt := pod.Status.StartTime.Time
 
 	for _, cs := range pod.Status.ContainerStatuses {

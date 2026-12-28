@@ -1472,17 +1472,34 @@ func (c *ContainerResourceCollector) resolveWorkload(pod *corev1.Pod) (string, s
 
 	// 3. Job owned by a CronJob: the CronJob is the workload a rule targets.
 	// A Job of its own stays unresolved, as before: its name is one run's.
-	// The Job is matched by UID as well as name, so neither a Job of another
-	// API group nor a later Job reusing the name claims this pod.
-	if controllerRef.Kind == kindJob && isBatchGroup(controllerRef) && c.jobLister != nil {
-		job, err := c.jobLister.Jobs(pod.Namespace).Get(controllerRef.Name)
-		if err == nil && job.UID == controllerRef.UID {
-			if jobController := metav1.GetControllerOf(job); jobController != nil &&
-				jobController.Kind == kindCronJob && isBatchGroup(jobController) {
-				return kindCronJob, jobController.Name
-			}
-		}
+	if name, ok := cronJobOfJobPod(c.jobLister, pod); ok {
+		return kindCronJob, name
 	}
 
 	return "", ""
+}
+
+// cronJobOfJobPod returns the CronJob that controls the Job controlling pod,
+// read from an owner-only Job cache (see newJobOwnerInformerFactory). ok is
+// false for a pod no Job controls, a Job no CronJob controls, and a Job the
+// cache does not hold. The Job is matched by UID as well as name, so neither a
+// Job of another API group nor a later Job reusing the name claims the pod.
+//
+// It is the one rule for naming a CronJob run's pod after its CronJob from a
+// cache: live metrics and the pod's health events both use it, so a CronJob's
+// events land under the workload its metrics do.
+func cronJobOfJobPod(jobs batchlisters.JobLister, pod *corev1.Pod) (string, bool) {
+	controllerRef := metav1.GetControllerOf(pod)
+	if jobs == nil || controllerRef == nil || controllerRef.Kind != kindJob || !isBatchGroup(controllerRef) {
+		return "", false
+	}
+	job, err := jobs.Jobs(pod.Namespace).Get(controllerRef.Name)
+	if err != nil || job.UID != controllerRef.UID {
+		return "", false
+	}
+	jobController := metav1.GetControllerOf(job)
+	if jobController == nil || jobController.Kind != kindCronJob || !isBatchGroup(jobController) {
+		return "", false
+	}
+	return jobController.Name, true
 }
