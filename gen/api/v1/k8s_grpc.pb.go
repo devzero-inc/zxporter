@@ -77,6 +77,7 @@ const (
 	K8SService_RemoveClusterTags_FullMethodName                = "/api.v1.K8SService/RemoveClusterTags"
 	K8SService_ListTags_FullMethodName                         = "/api.v1.K8SService/ListTags"
 	K8SService_GetMigPartedConfig_FullMethodName               = "/api.v1.K8SService/GetMigPartedConfig"
+	K8SService_ListCustomConfigMaps_FullMethodName             = "/api.v1.K8SService/ListCustomConfigMaps"
 )
 
 // K8SServiceClient is the client API for K8SService service.
@@ -223,6 +224,10 @@ type K8SServiceClient interface {
 	// from a cluster: the declared MIG partitioning profiles. Per-node applied
 	// state rides NodeDetails (mig_config_desired/mig_config_state).
 	GetMigPartedConfig(ctx context.Context, in *GetMigPartedConfigRequest, opts ...grpc.CallOption) (*GetMigPartedConfigResponse, error)
+	// ListCustomConfigMaps lists the ConfigMaps a cluster sends because its zxporter
+	// was told to (chart value zxporter.customConfigMaps), ordered by namespace and
+	// name. Empty for a cluster that did not opt in.
+	ListCustomConfigMaps(ctx context.Context, in *ListCustomConfigMapsRequest, opts ...grpc.CallOption) (*ListCustomConfigMapsResponse, error)
 }
 
 type k8SServiceClient struct {
@@ -758,6 +763,15 @@ func (c *k8SServiceClient) GetMigPartedConfig(ctx context.Context, in *GetMigPar
 	return out, nil
 }
 
+func (c *k8SServiceClient) ListCustomConfigMaps(ctx context.Context, in *ListCustomConfigMapsRequest, opts ...grpc.CallOption) (*ListCustomConfigMapsResponse, error) {
+	out := new(ListCustomConfigMapsResponse)
+	err := c.cc.Invoke(ctx, K8SService_ListCustomConfigMaps_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // K8SServiceServer is the server API for K8SService service.
 // All implementations must embed UnimplementedK8SServiceServer
 // for forward compatibility
@@ -902,6 +916,10 @@ type K8SServiceServer interface {
 	// from a cluster: the declared MIG partitioning profiles. Per-node applied
 	// state rides NodeDetails (mig_config_desired/mig_config_state).
 	GetMigPartedConfig(context.Context, *GetMigPartedConfigRequest) (*GetMigPartedConfigResponse, error)
+	// ListCustomConfigMaps lists the ConfigMaps a cluster sends because its zxporter
+	// was told to (chart value zxporter.customConfigMaps), ordered by namespace and
+	// name. Empty for a cluster that did not opt in.
+	ListCustomConfigMaps(context.Context, *ListCustomConfigMapsRequest) (*ListCustomConfigMapsResponse, error)
 	mustEmbedUnimplementedK8SServiceServer()
 }
 
@@ -1082,6 +1100,9 @@ func (UnimplementedK8SServiceServer) ListTags(context.Context, *ListTagsRequest)
 }
 func (UnimplementedK8SServiceServer) GetMigPartedConfig(context.Context, *GetMigPartedConfigRequest) (*GetMigPartedConfigResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetMigPartedConfig not implemented")
+}
+func (UnimplementedK8SServiceServer) ListCustomConfigMaps(context.Context, *ListCustomConfigMapsRequest) (*ListCustomConfigMapsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListCustomConfigMaps not implemented")
 }
 func (UnimplementedK8SServiceServer) mustEmbedUnimplementedK8SServiceServer() {}
 
@@ -2140,6 +2161,24 @@ func _K8SService_GetMigPartedConfig_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _K8SService_ListCustomConfigMaps_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListCustomConfigMapsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(K8SServiceServer).ListCustomConfigMaps(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: K8SService_ListCustomConfigMaps_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(K8SServiceServer).ListCustomConfigMaps(ctx, req.(*ListCustomConfigMapsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // K8SService_ServiceDesc is the grpc.ServiceDesc for K8SService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2378,6 +2417,10 @@ var K8SService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetMigPartedConfig",
 			Handler:    _K8SService_GetMigPartedConfig_Handler,
+		},
+		{
+			MethodName: "ListCustomConfigMaps",
+			Handler:    _K8SService_ListCustomConfigMaps_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

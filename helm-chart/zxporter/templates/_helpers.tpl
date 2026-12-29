@@ -129,6 +129,7 @@ Validate required configuration
   {{- if and (ne $gpuRuntimeMode "default") (empty $gpuRuntimeClassName) -}}
     {{- fail (printf "ERROR: global.gpuRuntime.runtimeClassName is required when global.gpuRuntime.mode is %s." $gpuRuntimeMode) -}}
   {{- end -}}
+  {{- include "zxporter.validateCustomConfigMaps" . -}}
 {{- end }}
 
 {{/*

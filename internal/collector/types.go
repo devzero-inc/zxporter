@@ -27,6 +27,7 @@ func AllResourceTypes() []ResourceType {
 		WorkerDeployment,
 		ExternalResource,
 		CronWorkflow, ArgoWorkflow,
+		CustomConfigMap,
 	}
 }
 

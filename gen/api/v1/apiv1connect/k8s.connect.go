@@ -201,6 +201,9 @@ const (
 	// K8SServiceGetMigPartedConfigProcedure is the fully-qualified name of the K8SService's
 	// GetMigPartedConfig RPC.
 	K8SServiceGetMigPartedConfigProcedure = "/api.v1.K8SService/GetMigPartedConfig"
+	// K8SServiceListCustomConfigMapsProcedure is the fully-qualified name of the K8SService's
+	// ListCustomConfigMaps RPC.
+	K8SServiceListCustomConfigMapsProcedure = "/api.v1.K8SService/ListCustomConfigMaps"
 	// ClusterMutationServiceCreateClusterProcedure is the fully-qualified name of the
 	// ClusterMutationService's CreateCluster RPC.
 	ClusterMutationServiceCreateClusterProcedure = "/api.v1.ClusterMutationService/CreateCluster"
@@ -369,6 +372,10 @@ type K8SServiceClient interface {
 	// from a cluster: the declared MIG partitioning profiles. Per-node applied
 	// state rides NodeDetails (mig_config_desired/mig_config_state).
 	GetMigPartedConfig(context.Context, *connect.Request[v1.GetMigPartedConfigRequest]) (*connect.Response[v1.GetMigPartedConfigResponse], error)
+	// ListCustomConfigMaps lists the ConfigMaps a cluster sends because its zxporter
+	// was told to (chart value zxporter.customConfigMaps), ordered by namespace and
+	// name. Empty for a cluster that did not opt in.
+	ListCustomConfigMaps(context.Context, *connect.Request[v1.ListCustomConfigMapsRequest]) (*connect.Response[v1.ListCustomConfigMapsResponse], error)
 }
 
 // NewK8SServiceClient constructs a client for the api.v1.K8SService service. By default, it uses
@@ -671,6 +678,11 @@ func NewK8SServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			baseURL+K8SServiceGetMigPartedConfigProcedure,
 			opts...,
 		),
+		listCustomConfigMaps: connect.NewClient[v1.ListCustomConfigMapsRequest, v1.ListCustomConfigMapsResponse](
+			httpClient,
+			baseURL+K8SServiceListCustomConfigMapsProcedure,
+			opts...,
+		),
 	}
 }
 
@@ -734,6 +746,7 @@ type k8SServiceClient struct {
 	removeClusterTags                *connect.Client[v1.RemoveClusterTagsRequest, v1.RemoveClusterTagsResponse]
 	listTags                         *connect.Client[v1.ListTagsRequest, v1.ListTagsResponse]
 	getMigPartedConfig               *connect.Client[v1.GetMigPartedConfigRequest, v1.GetMigPartedConfigResponse]
+	listCustomConfigMaps             *connect.Client[v1.ListCustomConfigMapsRequest, v1.ListCustomConfigMapsResponse]
 }
 
 // GetWorkloadsStats calls api.v1.K8SService.GetWorkloadsStats.
@@ -1032,6 +1045,11 @@ func (c *k8SServiceClient) GetMigPartedConfig(ctx context.Context, req *connect.
 	return c.getMigPartedConfig.CallUnary(ctx, req)
 }
 
+// ListCustomConfigMaps calls api.v1.K8SService.ListCustomConfigMaps.
+func (c *k8SServiceClient) ListCustomConfigMaps(ctx context.Context, req *connect.Request[v1.ListCustomConfigMapsRequest]) (*connect.Response[v1.ListCustomConfigMapsResponse], error) {
+	return c.listCustomConfigMaps.CallUnary(ctx, req)
+}
+
 // K8SServiceHandler is an implementation of the api.v1.K8SService service.
 type K8SServiceHandler interface {
 	// GetWorkloadsStats retrieves stats for workloads in a specific cluster.
@@ -1177,6 +1195,10 @@ type K8SServiceHandler interface {
 	// from a cluster: the declared MIG partitioning profiles. Per-node applied
 	// state rides NodeDetails (mig_config_desired/mig_config_state).
 	GetMigPartedConfig(context.Context, *connect.Request[v1.GetMigPartedConfigRequest]) (*connect.Response[v1.GetMigPartedConfigResponse], error)
+	// ListCustomConfigMaps lists the ConfigMaps a cluster sends because its zxporter
+	// was told to (chart value zxporter.customConfigMaps), ordered by namespace and
+	// name. Empty for a cluster that did not opt in.
+	ListCustomConfigMaps(context.Context, *connect.Request[v1.ListCustomConfigMapsRequest]) (*connect.Response[v1.ListCustomConfigMapsResponse], error)
 }
 
 // NewK8SServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -1475,6 +1497,11 @@ func NewK8SServiceHandler(svc K8SServiceHandler, opts ...connect.HandlerOption) 
 		svc.GetMigPartedConfig,
 		opts...,
 	)
+	k8SServiceListCustomConfigMapsHandler := connect.NewUnaryHandler(
+		K8SServiceListCustomConfigMapsProcedure,
+		svc.ListCustomConfigMaps,
+		opts...,
+	)
 	return "/api.v1.K8SService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case K8SServiceGetWorkloadsStatsProcedure:
@@ -1593,6 +1620,8 @@ func NewK8SServiceHandler(svc K8SServiceHandler, opts ...connect.HandlerOption) 
 			k8SServiceListTagsHandler.ServeHTTP(w, r)
 		case K8SServiceGetMigPartedConfigProcedure:
 			k8SServiceGetMigPartedConfigHandler.ServeHTTP(w, r)
+		case K8SServiceListCustomConfigMapsProcedure:
+			k8SServiceListCustomConfigMapsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1832,6 +1861,10 @@ func (UnimplementedK8SServiceHandler) ListTags(context.Context, *connect.Request
 
 func (UnimplementedK8SServiceHandler) GetMigPartedConfig(context.Context, *connect.Request[v1.GetMigPartedConfigRequest]) (*connect.Response[v1.GetMigPartedConfigResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v1.K8SService.GetMigPartedConfig is not implemented"))
+}
+
+func (UnimplementedK8SServiceHandler) ListCustomConfigMaps(context.Context, *connect.Request[v1.ListCustomConfigMapsRequest]) (*connect.Response[v1.ListCustomConfigMapsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v1.K8SService.ListCustomConfigMaps is not implemented"))
 }
 
 // ClusterMutationServiceClient is a client for the api.v1.ClusterMutationService service.

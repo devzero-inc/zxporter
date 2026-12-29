@@ -1,0 +1,79 @@
+{{- /*
+Read access to the ConfigMaps selected by zxporter.customConfigMaps, and nothing
+when it is empty. Exact names are granted by name. A label or a name pattern
+cannot be expressed in RBAC, so those grant every ConfigMap in their scope. Nor
+can a namespace pattern, so its scope is the whole cluster.
+Read-only always: chart_custom_configmaps_test.go holds this file to it.
+*/}}
+{{- /* scope ("" is the whole cluster) -> {all: bool, names: [string]} */}}
+{{- $scopes := dict }}
+{{- range $rule := .Values.zxporter.customConfigMaps }}
+  {{- $clusterWide := not (empty (or $rule.allNamespaces $rule.namespacePattern)) }}
+  {{- range $namespace := ternary (list "") ($rule.namespaces | default list) $clusterWide }}
+    {{- $scope := get $scopes $namespace | default (dict "all" false "names" list) }}
+    {{- if $rule.names }}
+      {{- $_ := set $scope "names" (concat $scope.names $rule.names | uniq | sortAlpha) }}
+    {{- else }}
+      {{- $_ := set $scope "all" true }}
+    {{- end }}
+    {{- $_ := set $scopes $namespace $scope }}
+  {{- end }}
+{{- end }}
+{{- range $namespace := keys $scopes | sortAlpha }}
+{{- $scope := get $scopes $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ ternary "Role" "ClusterRole" (ne $namespace "") }}
+metadata:
+  {{- with (include "zxporter.commonAnnotations" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    {{- with (include "zxporter.commonLabels" $) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-custom-configmaps
+  {{- with $namespace }}
+  namespace: {{ . }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    {{- if not $scope.all }}
+    resourceNames:
+      {{- toYaml $scope.names | nindent 6 }}
+    {{- end }}
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ ternary "RoleBinding" "ClusterRoleBinding" (ne $namespace "") }}
+metadata:
+  {{- with (include "zxporter.commonAnnotations" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    {{- with (include "zxporter.commonLabels" $) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    app.kubernetes.io/name: devzero-zxporter
+  name: devzero-zxporter-custom-configmaps
+  {{- with $namespace }}
+  namespace: {{ . }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ ternary "Role" "ClusterRole" (ne $namespace "") }}
+  name: devzero-zxporter-custom-configmaps
+subjects:
+  - kind: ServiceAccount
+    name: devzero-zxporter-controller-manager
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

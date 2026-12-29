@@ -169,6 +169,10 @@ type PolicyConfig struct {
 	MigPartedConfigMapName      string
 	MigPartedConfigMapNamespace string
 
+	// CustomConfigMapRules is the raw CUSTOM_CONFIGMAPS setting: which
+	// ConfigMaps the user opted in to sending. Empty collects none.
+	CustomConfigMapRules string
+
 	KubeContextName         string
 	DakrURL                 string
 	ClusterToken            string
@@ -243,6 +247,8 @@ func (c PolicyConfig) String() string {
 // list/watch requests carry a metadata.name field selector, which is what lets
 // RBAC authorize them against resourceNames. A ClusterRole's resourceNames match
 // the name in every namespace.
+// ConfigMaps a user selects with the chart value zxporter.customConfigMaps get
+// roles of their own from the chart (templates/custom-configmaps-rbac.yaml).
 // liqo-clusterid-configmap is Liqo's own cluster ID (ClusterCollector), read
 // with a plain get, so a peered cluster can be linked to its peer.
 // +kubebuilder:rbac:groups="",resources=configmaps,resourceNames=kubeadm-config;cluster-autoscaler-status;default-mig-parted-config;liqo-clusterid-configmap,verbs=get;list;watch
@@ -619,6 +625,8 @@ func (r *CollectionPolicyReconciler) createNewConfig(
 
 		MigPartedConfigMapName:      envSpec.Policies.MigPartedConfigMapName,
 		MigPartedConfigMapNamespace: envSpec.Policies.MigPartedConfigMapNamespace,
+
+		CustomConfigMapRules: util.CustomConfigMapRules(),
 	}
 
 	if envSpec.Policies.NumResourceProcessors != nil &&
@@ -1399,6 +1407,10 @@ func (r *CollectionPolicyReconciler) identifyAffectedCollectors(
 		affectedCollectors[collector.FlaggerAlertProvider.String()] = true
 	}
 
+	if oldConfig.CustomConfigMapRules != newConfig.CustomConfigMapRules {
+		affectedCollectors[collector.CustomConfigMap.String()] = true
+	}
+
 	// Switching env var collection must resend every object in its new form:
 	// dakr keeps the last copy it received, and an unchanged object is not sent
 	// again until it changes. A full restart re-lists every informer.
@@ -2036,6 +2048,12 @@ func (r *CollectionPolicyReconciler) restartCollectors(
 				logger,
 				r.TelemetryLogger,
 			)
+		case collector.CustomConfigMap.String():
+			custom, enabled := r.newCustomConfigMapCollector(logger, newConfig)
+			if !enabled {
+				continue
+			}
+			replacedCollector = custom
 		case "mig_parted_config":
 			replacedCollector = collector.NewMigPartedConfigCollector(
 				r.K8sClient,
@@ -3191,7 +3209,7 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 	config *PolicyConfig,
 	metricsClient *metricsv1.Clientset,
 ) []resourceCollectorSpec {
-	return []resourceCollectorSpec{
+	specs := []resourceCollectorSpec{
 		{
 			collector: collector.NewEndpointCollector(
 				r.K8sClient,
@@ -4415,6 +4433,37 @@ func (r *CollectionPolicyReconciler) resourceCollectorSpecs(
 			name: collector.ClusterAutoscalerStatus,
 		},
 	}
+	if custom, enabled := r.newCustomConfigMapCollector(logger, config); enabled {
+		specs = append(specs, resourceCollectorSpec{collector: custom, name: collector.CustomConfigMap})
+	}
+	return specs
+}
+
+// newCustomConfigMapCollector builds the collector of user-selected ConfigMaps.
+// It reports false, and the caller registers nothing, when there are no rules or
+// when they do not parse: a rule nobody can read must not collect anything, and
+// must not stop the other collectors either.
+func (r *CollectionPolicyReconciler) newCustomConfigMapCollector(
+	logger logr.Logger,
+	config *PolicyConfig,
+) (*collector.CustomConfigMapCollector, bool) {
+	rules, err := collector.ParseCustomConfigMapRules(config.CustomConfigMapRules, podNamespace())
+	if err != nil {
+		logger.Error(err, "Invalid CUSTOM_CONFIGMAPS, collecting no custom ConfigMaps")
+		return nil, false
+	}
+	if rules.Empty() {
+		return nil, false
+	}
+	return collector.NewCustomConfigMapCollector(
+		r.K8sClient,
+		r.MetadataClient,
+		rules,
+		collector.DefaultMaxBatchSize,
+		collector.DefaultMaxBatchTime,
+		logger,
+		r.TelemetryLogger,
+	), true
 }
 
 // envVarCollectionDisabled maps the CollectionPolicy envVarCollection value to
@@ -4997,6 +5046,12 @@ func (r *CollectionPolicyReconciler) handleDisabledCollectorsChange(
 					logger,
 					r.TelemetryLogger,
 				)
+			case collector.CustomConfigMap.String():
+				custom, enabled := r.newCustomConfigMapCollector(logger, newConfig)
+				if !enabled {
+					continue
+				}
+				replacedCollector = custom
 			case "mig_parted_config":
 				replacedCollector = collector.NewMigPartedConfigCollector(
 					r.K8sClient,
