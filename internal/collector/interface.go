@@ -221,6 +221,9 @@ const (
 	// ArgoWorkflow is one Argo Workflow run, sent without its steps: it links
 	// the run's pods to the CronWorkflow that started it.
 	ArgoWorkflow
+	// CustomConfigMap is a ConfigMap the user opted in to sending
+	// (CustomConfigMapRules).
+	CustomConfigMap
 )
 
 // String returns the string representation of the ResourceType
@@ -326,6 +329,7 @@ func (r ResourceType) String() string {
 		ExternalResource:                   "external_resource",
 		CronWorkflow:                       "cron_workflow",
 		ArgoWorkflow:                       "argo_workflow",
+		CustomConfigMap:                    "custom_config_map",
 	}
 
 	if name, ok := names[r]; ok {
@@ -435,6 +439,7 @@ var resourceProtoTypes = map[ResourceType]gen.ResourceType{
 	ExternalResource:                   gen.ResourceType_RESOURCE_TYPE_EXTERNAL_RESOURCE,
 	CronWorkflow:                       gen.ResourceType_RESOURCE_TYPE_CRON_WORKFLOW,
 	ArgoWorkflow:                       gen.ResourceType_RESOURCE_TYPE_ARGO_WORKFLOW,
+	CustomConfigMap:                    gen.ResourceType_RESOURCE_TYPE_CUSTOM_CONFIG_MAP,
 }
 
 // ProtoType returns the protobuf wire enum for the ResourceType.

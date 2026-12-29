@@ -38,7 +38,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.18"
+  tag: "v0.3.19"
 # -- Pull secrets for the controller pod, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -99,6 +99,33 @@ zxporter:
   # (default-mig-parted-config in the gpu-operator namespace).
   migPartedConfigMapName: ""
   migPartedConfigMapNamespace: ""
+  # ConfigMaps to send to DevZero, for example the settings of an in-house
+  # autoscaler. Empty (the default) sends none and grants nothing.
+  #
+  # Each rule needs a scope and a selector:
+  #   scope:    namespaces: [a, b]  or  namespacePattern: "team-*"
+  #             or  allNamespaces: true
+  #   selector: names: [x]  or  matchLabels and/or namePattern ("*-config")
+  # dataKeys (optional) sends only those data keys.
+  #
+  # The rules also decide what zxporter MAY read (get, list, watch on
+  # ConfigMaps, never a write). Kubernetes cannot limit access by label or
+  # pattern, so those grant every ConfigMap in the scope, although zxporter
+  # reads only the content of the ones that match:
+  #   names                       -> only the ConfigMaps with these names
+  #   namePattern or matchLabels  -> every ConfigMap in the scope
+  # Nor can it limit access by namespace pattern: namespacePattern grants the
+  # same access as allNamespaces, and only narrows what is collected.
+  # A listed namespace must exist, or the install fails.
+  #
+  # Credentials are redacted before anything is sent, text that is neither YAML
+  # nor JSON is withheld, and ConfigMaps in zxporter's own namespace or holding a
+  # DevZero token are never read. See docs/custom-configmaps.md in the zxporter
+  # repository, which also shows how to preview what would be sent.
+  customConfigMaps: []
+  # - namespaces: [team-a]
+  #   namePattern: "*-autoscaler-config"
+  #   dataKeys: [config.yaml]
   # How many nodes' metrics NodeCollector fetches in parallel per sweep.
   # Raise this for clusters with hundreds of nodes — see the
   # NodeMetricsConcurrency field doc in api/v1/collectionpolicy_types.go for

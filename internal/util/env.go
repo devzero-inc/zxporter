@@ -128,6 +128,12 @@ const (
 	// Default value: gpu-operator
 	_ENV_MIG_PARTED_CONFIGMAP_NAMESPACE = "MIG_PARTED_CONFIGMAP_NAMESPACE"
 
+	// CUSTOM_CONFIGMAPS is a JSON list of rules selecting ConfigMaps to collect
+	// (collector.CustomConfigMapRule). Only the Helm chart sets it, from
+	// zxporter.customConfigMaps, because it renders the matching RBAC with it.
+	// Default value: [] (collect none)
+	_ENV_CUSTOM_CONFIGMAPS = "CUSTOM_CONFIGMAPS"
+
 	// Exclusions for specific resources follow the format:
 	// EXCLUDED_<RESOURCE>_<NAMESPACE>_<n>
 	// Example: EXCLUDED_POD_default_my-pod=true
@@ -313,6 +319,13 @@ func getEnv(key string) string {
 	}
 
 	return ""
+}
+
+// CustomConfigMapRules returns the raw CUSTOM_CONFIGMAPS setting. It is not part
+// of CollectionPolicySpec: a rule is useless without the RBAC the chart renders
+// for it, so a CollectionPolicy could not turn it on.
+func CustomConfigMapRules() string {
+	return getEnv(_ENV_CUSTOM_CONFIGMAPS)
 }
 
 // LoadCollectionPolicySpecFromEnv reads environment variables, applies them

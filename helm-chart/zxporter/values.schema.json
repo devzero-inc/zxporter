@@ -52,6 +52,51 @@
         },
         "migPartedConfigMapName": {},
         "migPartedConfigMapNamespace": {},
+        "customConfigMaps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "namespaces": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "namespacePattern": {
+                "type": "string"
+              },
+              "allNamespaces": {
+                "type": "boolean"
+              },
+              "names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "matchLabels": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "namePattern": {
+                "type": "string"
+              },
+              "dataKeys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "nodeMetricsConcurrency": {},
         "nodemonRequestTimeout": {},
         "kubeletFallbackTimeout": {},
