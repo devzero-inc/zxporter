@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/devzero-inc/zxporter/internal/networkmonitor/ebpf"
 	"github.com/devzero-inc/zxporter/internal/networkmonitor/redmetrics"
 	"github.com/devzero-inc/zxporter/internal/networkmonitor/redmetrics/socketprobe"
+	"github.com/devzero-inc/zxporter/internal/networkmonitor/redmetrics/tlsprobe"
 	"github.com/devzero-inc/zxporter/internal/transport"
 	"github.com/devzero-inc/zxporter/internal/version"
 	"github.com/go-logr/logr"
@@ -82,6 +84,13 @@ var (
 		false,
 		"Record per-container inbound RED metrics using socket probes. Off by default: "+
 			"it attaches kprobes and holds per-connection state, so it must be switched on deliberately.",
+	)
+	tlsCoverage = flag.Bool(
+		"tls-coverage",
+		false,
+		"Cover TLS-carrying connections by reading plaintext at the TLS library rather than "+
+			"at the socket. Requires -container-red-metrics, and requires the pod to share the "+
+			"node's PID namespace so the agent can see the libraries other containers map.",
 	)
 	pprofAddr = flag.String(
 		"pprof-bind-address",
@@ -304,7 +313,7 @@ func main() {
 	go monitor.Start(ctx)
 
 	stopRedMetrics := startContainerRedMetrics(
-		ctx, *containerRedMetrics, logger, monitor, podCache, healthManager,
+		ctx, *containerRedMetrics, *tlsCoverage, logger, monitor, podCache, healthManager,
 	)
 	defer stopRedMetrics()
 
@@ -521,7 +530,9 @@ func getKubeConfig(kubeconfigPath string) (*rest.Config, error) {
 // kernel.
 type socketProbe interface {
 	Attach() error
-	Run(ctx context.Context, sink func(redmetrics.SocketEvent)) error
+	Run(ctx context.Context, sink func(redmetrics.SocketEvent) bool) error
+	Stats() (socketprobe.Stats, error)
+	SyncTLS(targets []tlsprobe.Target) (int, error)
 	Close() error
 }
 
@@ -530,22 +541,191 @@ type redMetricsSink interface {
 	EnableContainerRedMetrics(agg *redmetrics.Aggregator)
 }
 
+// hostProcRoot is the process filesystem as this pod sees it. With the node's PID
+// namespace shared, that is every process on the node; without it, only this pod's
+// own -- which is why TLS coverage asks for hostPID and says so when it finds
+// nothing.
+const hostProcRoot = "/proc"
+
+// tlsScanner finds the TLS libraries on the node.
+type tlsScanner interface {
+	Scan() (tlsprobe.Discovery, error)
+}
+
+// tlsCoverageSync keeps the probe attached to the TLS libraries the node's containers
+// are using. A nil one is TLS coverage being off.
+type tlsCoverageSync struct {
+	scanner tlsScanner
+	logger  logr.Logger
+	// summary is what was last logged, so that an unchanged node is not logged again.
+	summary string
+}
+
+// sync attaches to libraries that appeared and detaches from ones that went, and
+// returns what to add to the health report. The error is for coverage that is not
+// working at all: one library that could not be attached to is logged and tried again.
+func (c *tlsCoverageSync) sync(probe socketProbe) (map[string]string, error) {
+	if c == nil {
+		return map[string]string{"tls": redMetricsDisabled}, nil
+	}
+
+	found, err := c.scanner.Scan()
+	if err != nil {
+		return map[string]string{"tls": redMetricsFailed}, err
+	}
+	if summary := found.Summary(); summary != c.summary {
+		c.logger.Info(summary)
+		c.summary = summary
+	}
+
+	attached, err := probe.SyncTLS(found.Targets)
+	metadata := map[string]string{
+		"tls":                   redMetricsAttached,
+		"tls_libraries":         strconv.Itoa(attached),
+		"tls_libraries_skipped": strconv.Itoa(len(found.Skipped)),
+	}
+	if err != nil {
+		c.logger.Error(err, "Failed to attach to TLS libraries")
+		if attached == 0 {
+			metadata["tls"] = redMetricsFailed
+			return metadata, err
+		}
+	}
+	return metadata, nil
+}
+
 // startContainerRedMetrics switches on container RED metrics, returning a stop
-// function. When the feature is off -- which is the default -- it does nothing
-// and returns a no-op, so the disabled path costs one branch and touches no
-// kernel state at all.
+// function. When the feature is off -- which is the default -- it only says so on the
+// health report and returns a no-op, so the disabled path touches no kernel state
+// at all.
 func startContainerRedMetrics(
 	ctx context.Context,
-	enabled bool,
+	enabled, tlsCoverage bool,
 	logger logr.Logger,
 	monitor redMetricsSink,
 	pods redmetrics.PodLookup,
 	healthManager *health.HealthManager,
 ) func() {
 	if !enabled {
+		reportContainerRedMetrics(healthManager, health.HealthStatusHealthy, redMetricsDisabled,
+			"disabled: config.containerRedMetrics is false in the zxporter-netmon chart values, "+
+				"so no request rate, error or latency data is collected",
+			"set config.containerRedMetrics to true in the zxporter-netmon chart values and upgrade the release")
 		return func() {}
 	}
-	return enableContainerRedMetrics(ctx, logger, monitor, pods, healthManager, socketprobe.New(logger))
+	var tls *tlsCoverageSync
+	if tlsCoverage {
+		tls = &tlsCoverageSync{scanner: tlsprobe.NewScanner(hostProcRoot, logger), logger: logger}
+	}
+	return enableContainerRedMetrics(
+		ctx, logger, monitor, pods, healthManager, socketprobe.New(logger, tlsCoverage), tls,
+	)
+}
+
+// Values of the container_red_metrics component's "state" metadata key. The web
+// app matches on them (web/utils/functions/requestMetricsState.ts), so they are a
+// wire format: add to them, never rename them.
+const (
+	redMetricsDisabled    = "disabled"
+	redMetricsUnsupported = "unsupported"
+	redMetricsAttached    = "attached"
+	redMetricsFailed      = "failed"
+)
+
+// reportContainerRedMetrics puts the feature's state on the health report, with
+// what to do about it when there is something to do.
+func reportContainerRedMetrics(
+	healthManager *health.HealthManager,
+	status health.HealthStatus,
+	state, message, remediation string,
+) {
+	metadata := map[string]string{"state": state}
+	if remediation != "" {
+		metadata["remediation"] = remediation
+	}
+	healthManager.Register(health.ComponentContainerRedMetrics)
+	healthManager.UpdateStatus(health.ComponentContainerRedMetrics, status, message, metadata)
+}
+
+const (
+	// redMetricsLossInterval matches the heartbeat, so each report covers about the
+	// minute before it.
+	redMetricsLossInterval = time.Minute
+	// redMetricsLossThreshold is the share of lost events above which the request
+	// counts are wrong enough to say so.
+	redMetricsLossThreshold = 0.01
+)
+
+// checkRedMetrics brings the TLS attachments up to date, reports them with the socket
+// events lost since last, and returns the probe's current counts.
+//
+// Every heartbeat that is not healthy is logged by dakr with its metadata, so the
+// node's name is there to find it by: the stored row is one per cluster, whichever
+// node reported last.
+func checkRedMetrics(
+	healthManager *health.HealthManager,
+	probe socketProbe,
+	tls *tlsCoverageSync,
+	last socketprobe.Stats,
+	node string,
+	logger logr.Logger,
+) socketprobe.Stats {
+	metadata, tlsErr := tls.sync(probe)
+
+	current, err := probe.Stats()
+	if err != nil {
+		logger.Error(err, "Failed to read container RED metrics probe counts")
+		return last
+	}
+	lost, read := current.Lost-last.Lost, current.Read-last.Read
+	status, message := health.HealthStatusHealthy, "attached"
+	metadata["state"] = redMetricsAttached
+	metadata["node"] = node
+	metadata["events_read"] = strconv.FormatUint(read, 10)
+	metadata["events_lost"] = strconv.FormatUint(lost, 10)
+	if tlsErr != nil {
+		status = health.HealthStatusDegraded
+		message = fmt.Sprintf("node %s counts HTTPS connections but can't measure their requests: %v", node, tlsErr)
+	}
+	if share := float64(lost) / float64(max(lost+read, 1)); share > redMetricsLossThreshold {
+		status = health.HealthStatusDegraded
+		message = fmt.Sprintf("node %s lost %.1f%% of socket events in the last minute, "+
+			"so its request counts are too low", node, share*100)
+		metadata["remediation"] = "raise containerRedMetricsResources.limits.cpu in the zxporter-netmon chart values"
+		logger.Info("Container RED metrics lost socket events", "lost", lost, "read", read)
+	}
+	healthManager.UpdateStatus(health.ComponentContainerRedMetrics, status, message, metadata)
+	return current
+}
+
+// watchContainerRedMetrics keeps an attached probe's health current until it stops.
+// It is the only writer of that status, so a loss report can't overwrite a failure.
+func watchContainerRedMetrics(
+	healthManager *health.HealthManager,
+	probe socketProbe,
+	tls *tlsCoverageSync,
+	stopped <-chan error,
+	tick <-chan time.Time,
+	node string,
+	logger logr.Logger,
+) {
+	// Now rather than at the first tick: the sooner a library is attached to, the fewer
+	// connections open before it is.
+	last := checkRedMetrics(healthManager, probe, tls, socketprobe.Stats{}, node, logger)
+	for {
+		select {
+		case err := <-stopped:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error(err, "Container RED metrics socket probe stopped")
+				reportContainerRedMetrics(
+					healthManager, health.HealthStatusUnhealthy, redMetricsFailed, err.Error(), "",
+				)
+			}
+			return
+		case <-tick:
+			last = checkRedMetrics(healthManager, probe, tls, last, node, logger)
+		}
+	}
 }
 
 // enableContainerRedMetrics does the work, against an injected probe.
@@ -556,40 +736,37 @@ func enableContainerRedMetrics(
 	pods redmetrics.PodLookup,
 	healthManager *health.HealthManager,
 	probe socketProbe,
+	tls *tlsCoverageSync,
 ) func() {
-	healthManager.Register(health.ComponentContainerRedMetrics)
-
 	if err := probe.Attach(); err != nil {
 		if errors.Is(err, socketprobe.ErrUnsupported) {
 			// The kernel cannot carry the probe. That is a node that will never
-			// report, not a node that is failing, so the component is removed from
-			// the report rather than left in it as unhealthy -- otherwise a
-			// privileged DaemonSet sits in a permanent alarm state over something no
-			// operator action can fix.
+			// report, not a node that is failing, so it is reported healthy with the
+			// reason -- an unhealthy status would put a privileged DaemonSet into a
+			// permanent alarm over something no restart can fix.
 			logger.Info("Container RED metrics unsupported on this kernel, continuing without them")
-			healthManager.Deregister(health.ComponentContainerRedMetrics)
+			reportContainerRedMetrics(healthManager, health.HealthStatusHealthy, redMetricsUnsupported,
+				"unsupported on this node: "+err.Error(),
+				"run nodes whose kernel exposes BTF at /sys/kernel/btf/vmlinux")
 			return func() {}
 		}
 		logger.Error(err, "Failed to attach container RED metrics socket probe")
-		healthManager.UpdateStatus(
-			health.ComponentContainerRedMetrics, health.HealthStatusUnhealthy, err.Error(), nil,
+		reportContainerRedMetrics(
+			healthManager, health.HealthStatusUnhealthy, redMetricsFailed, err.Error(), "",
 		)
 		return func() {}
 	}
 
 	aggregator := redmetrics.NewAggregator(redmetrics.DefaultConfig(), redmetrics.SystemClock{}, pods, logger)
 	monitor.EnableContainerRedMetrics(aggregator)
-	healthManager.UpdateStatus(
-		health.ComponentContainerRedMetrics, health.HealthStatusHealthy, "attached", nil,
-	)
+	reportContainerRedMetrics(healthManager, health.HealthStatusHealthy, redMetricsAttached, "attached", "")
 
+	stopped := make(chan error, 1)
+	go func() { stopped <- probe.Run(ctx, aggregator.Observe) }()
 	go func() {
-		if err := probe.Run(ctx, aggregator.Observe); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Error(err, "Container RED metrics socket probe stopped")
-			healthManager.UpdateStatus(
-				health.ComponentContainerRedMetrics, health.HealthStatusUnhealthy, err.Error(), nil,
-			)
-		}
+		ticker := time.NewTicker(redMetricsLossInterval)
+		defer ticker.Stop()
+		watchContainerRedMetrics(healthManager, probe, tls, stopped, ticker.C, os.Getenv("NODE_NAME"), logger)
 	}()
 
 	return func() {

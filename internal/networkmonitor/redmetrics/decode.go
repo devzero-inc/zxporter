@@ -64,11 +64,27 @@ type halfStream struct {
 	// means the next byte on this half starts something the decoder reads.
 	skip uint64
 
-	// carry holds bytes from earlier events that did not add up to a whole unit,
-	// so the next event resumes rather than losing them. Only HTTP/2 fills it --
-	// its frames declare their length, so a split one can be waited out. HTTP/1.1
-	// has no such marker and goes opaque on a split header block instead.
+	// untilPeer means the message on this half has a body whose end the decoder
+	// cannot find: chunked, delimited by the connection closing, or behind a header
+	// block the probe did not copy whole. Everything on this half is passed over
+	// until the other half says the message is over: a new request ends the response
+	// before it, and a final response ends the request it answers. HTTP/1.1 only.
+	untilPeer bool
+
+	// skipDoubted means a new request arrived while skip still had bytes to pass
+	// over. Either the client pipelined, or the rest of the body left by a path the
+	// probes do not see: before kernel 6.5, sendfile bypasses tcp_sendmsg. The next
+	// event settles it, by being a message or not. HTTP/1.1 responses only.
+	skipDoubted bool
+
+	// carry holds bytes from earlier events that did not add up to a whole unit --
+	// an HTTP/2 frame or header block, or an HTTP/1.1 header block -- so the next
+	// event resumes rather than losing them.
 	carry []byte
+
+	// carryAt is when the first byte in carry crossed the socket. An HTTP/1.1
+	// message is stamped with it, since that is when the message began.
+	carryAt time.Time
 }
 
 // pending is one outstanding request: observed starting, not yet observed
@@ -124,6 +140,14 @@ type connection struct {
 
 	state decodeState
 
+	// tls means the bytes are plaintext read at the connection's TLS library. Bytes
+	// from its socket are then ciphertext, and never part of the same stream.
+	tls bool
+
+	// countedOpaque means a conn_count has been filed for the connection. It outlives
+	// the handover to plaintext, which starts everything else over.
+	countedOpaque bool
+
 	request, response halfStream
 
 	// h2 is the HPACK and header-block state, allocated only for a connection
@@ -135,6 +159,12 @@ type connection struct {
 	// the oldest outstanding one is the answer. On HTTP/2 the stream id does the
 	// pairing and the order only serves the sweep, which needs oldest first.
 	inflight []pending
+}
+
+// readable reports whether the decoder still reads the connection. Neither state
+// that says no is ever left.
+func (c *connection) readable() bool {
+	return c.state != stateIgnored && c.state != stateOpaque
 }
 
 // stream is the half an event's bytes crossed on.
@@ -156,9 +186,11 @@ func (c *connection) stream(which role) *halfStream {
 }
 
 // roleOf maps a syscall to a half. Only inbound connections are decoded, so bytes
-// arriving are always a request and bytes leaving are always its answer.
+// arriving are always a request and bytes leaving are always its answer. Where the
+// bytes were read -- the socket, or the boundary with a TLS library -- says nothing
+// about which half they belong to.
 func roleOf(p SyscallPath) role {
-	if p == SyscallRecv {
+	if p.isRecv() {
 		return roleRequest
 	}
 	return roleResponse
@@ -214,10 +246,23 @@ func (a *Aggregator) decodeLocked(c *connection, ev SocketEvent) {
 		}
 		a.sniffLocked(c, ev, payload)
 	case stateHTTP1:
-		a.walkHTTP1Locked(c, which, ev, payload, uint64(ev.TrueLen))
+		hs := c.stream(which)
+		start := hs.startedAt(ev.Timestamp)
+		buf, trueLen := joinCarry(hs, payload, uint64(ev.TrueLen))
+		a.releaseLocked(&hs.carry)
+		a.walkHTTP1Locked(c, which, ev, start, buf, trueLen)
 	case stateHTTP2:
 		a.decodeHTTP2Locked(c, which, ev, payload)
 	}
+}
+
+// startedAt is when the message at the front of this half began: the arrival of
+// its held-over first bytes if there are any, and otherwise this event.
+func (h *halfStream) startedAt(at time.Time) time.Time {
+	if len(h.carry) > 0 {
+		return h.carryAt
+	}
+	return at
 }
 
 // joinCarry puts an event's bytes after whatever was held over from earlier ones,
@@ -303,14 +348,40 @@ func (a *Aggregator) releaseBuffersLocked(c *connection) {
 // probe copied the connection goes opaque rather than guessing at what it could not
 // see.
 //
-// Unlike the HTTP/2 walk it never holds bytes over. A split header block could in
-// principle be waited out too, but HTTP/1.1 gives no length to wait for and no
-// marker to resynchronise on, so the same code would be waiting on something that
-// may never come while the connection's real traffic went unread.
-func (a *Aggregator) walkHTTP1Locked(c *connection, which role, ev SocketEvent, buf []byte, trueLen uint64) {
+// start is when the first byte of buf crossed the socket, which is earlier than the
+// event when a header block arrived in pieces. That is routine rather than exotic:
+// Go's net/http reads one byte ahead while a handler runs, so the next request on a
+// keep-alive connection often arrives as "G" and then "ET / HTTP/1.1".
+func (a *Aggregator) walkHTTP1Locked(c *connection, which role, ev SocketEvent, start time.Time, buf []byte, trueLen uint64) {
 	stream := c.stream(which)
 
-	for pos := uint64(0); pos < trueLen; {
+	if stream.skipDoubted && stream.skip > 0 {
+		whole := trueLen == uint64(len(buf))
+		_, isMessage := parseMessageStartLocked(c, which, buf)
+		if !isMessage && !whole {
+			_, isMessage = parseStartLine(which, buf)
+		}
+		if !isMessage && whole && mayBecomeMessage(which, buf) {
+			// Too little of it to tell a header block from a body.
+			a.holdLocked(c, stream, ev, buf, 0, trueLen)
+			stream.carryAt = start
+			return
+		}
+		if isMessage {
+			stream.skip = 0
+		}
+	}
+	stream.skipDoubted = false
+
+	for pos := uint64(0); pos < trueLen; start = ev.Timestamp {
+		if stream.untilPeer {
+			if which == roleRequest && pipelinedBehind(buf[min(pos, uint64(len(buf))):]) {
+				// Its answer would be paired with a later request, since this half is
+				// being passed over and the request with it.
+				a.goOpaqueLocked(c, ev.Timestamp)
+			}
+			return
+		}
 		if stream.skip > 0 {
 			pos = stream.consumeSkip(pos, trueLen)
 			continue
@@ -324,6 +395,18 @@ func (a *Aggregator) walkHTTP1Locked(c *connection, which role, ev SocketEvent, 
 		}
 
 		msg, ok := parseMessageStartLocked(c, which, buf[pos:])
+		if !ok && trueLen == uint64(len(buf)) && mayBecomeMessage(which, buf[pos:]) {
+			// Every byte that crossed is here and the header block is not finished,
+			// so the rest is still to come.
+			a.holdLocked(c, stream, ev, buf, pos, trueLen)
+			stream.carryAt = start
+			return
+		}
+		if !ok && trueLen > uint64(len(buf)) {
+			// The header block ran past what the probe copied. Its first line is
+			// enough to measure the message; only where it ends is lost.
+			msg, ok = parseStartLine(which, buf[pos:])
+		}
 		if !ok {
 			a.goOpaqueLocked(c, ev.Timestamp)
 			return
@@ -333,19 +416,15 @@ func (a *Aggregator) walkHTTP1Locked(c *connection, which role, ev SocketEvent, 
 		if msg.bodyLen > 0 {
 			stream.skip = uint64(msg.bodyLen)
 		}
+		// Set before the message is recorded: a final response ends a request body of
+		// unknown length, and recording is where that happens.
+		stream.untilPeer = msg.bodyLen == bodyLenUnknown
 
-		a.recordMessageLocked(c, which, ev.Timestamp, msg)
+		a.recordMessageLocked(c, which, start, msg)
 
-		if msg.bodyLen == bodyLenUnknown {
-			// A chunked or close-delimited body: this message was accounted for, but
-			// where it ends is not knowable from a length, so neither is the next
-			// boundary on this connection.
-			a.goOpaqueLocked(c, ev.Timestamp)
-			return
-		}
-
-		if c.state == stateOpaque {
-			// recordMessageLocked gave up on the connection -- the in-flight cap.
+		if c.state == stateOpaque || msg.headerLen == 0 {
+			// recordMessageLocked gave up on the connection, or only the first line of
+			// the message was read and the rest of the event is its header block.
 			return
 		}
 	}
@@ -365,6 +444,12 @@ func parseMessageStartLocked(c *connection, which role, b []byte) (messageStart,
 // goes on the in-flight list, a response completes the oldest one.
 func (a *Aggregator) recordMessageLocked(c *connection, which role, at time.Time, msg messageStart) {
 	if which == roleRequest {
+		// Without pipelining a client sends a request only once it has read the whole
+		// answer to the last one, so this is where a response of unknown length ended.
+		// If the client did pipeline, the rest of that response is still to come, does
+		// not parse as one, and takes the connection opaque.
+		c.response.untilPeer = false
+		c.response.skipDoubted = c.response.skip > 0 && len(c.inflight) == 0
 		a.startRequestLocked(c, at, msg.method)
 		return
 	}
@@ -375,6 +460,19 @@ func (a *Aggregator) recordMessageLocked(c *connection, which role, at time.Time
 		return
 	}
 	a.completeRequestLocked(c, at, msg.status)
+
+	if len(c.inflight) == 0 {
+		// Nothing is left to answer, so the request this answered is over too. A
+		// server that answered before reading all of it leaves body bytes behind,
+		// which do not parse as a request and take the connection opaque.
+		c.request.untilPeer = false
+		return
+	}
+	if msg.bodyLen == bodyLenUnknown {
+		// The next answer follows this one on the same half with no request between
+		// them to mark where, so it would be paired with the wrong request.
+		a.goOpaqueLocked(c, at)
+	}
 }
 
 // startRequestLocked begins tracking one HTTP/1.1 request.
@@ -462,7 +560,11 @@ func (a *Aggregator) goOpaqueLocked(c *connection, at time.Time) {
 	c.inflight = nil
 	a.releaseBuffersLocked(c)
 
+	if c.countedOpaque {
+		return
+	}
 	if bucket := a.countersLocked(at, c.container); bucket != nil {
 		bucket.connCount++
+		c.countedOpaque = true
 	}
 }

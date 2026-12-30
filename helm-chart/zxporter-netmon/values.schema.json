@@ -119,6 +119,7 @@
         "clusterToken": {},
         "tokenSecretName": {},
         "containerRedMetrics": {},
+        "tlsCoverage": {},
         "pprofBindAddress": {},
         "pprofMutexFraction": {},
         "pprofBlockRate": {}

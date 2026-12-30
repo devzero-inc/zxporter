@@ -136,6 +136,7 @@ func (a *Aggregator) sniffLocked(c *connection, ev SocketEvent, payload []byte) 
 	}
 
 	hs := c.stream(roleRequest)
+	start := hs.startedAt(ev.Timestamp)
 	buf, trueLen := joinCarry(hs, payload, uint64(ev.TrueLen))
 
 	switch {
@@ -159,11 +160,12 @@ func (a *Aggregator) sniffLocked(c *connection, ev SocketEvent, payload []byte) 
 		if !a.bufferLocked(&hs.carry, buf) {
 			a.goOpaqueLocked(c, ev.Timestamp)
 		}
+		hs.carryAt = start
 
 	default:
 		a.releaseLocked(&hs.carry)
 		c.state = stateHTTP1
-		a.walkHTTP1Locked(c, roleRequest, ev, buf, trueLen)
+		a.walkHTTP1Locked(c, roleRequest, ev, start, buf, trueLen)
 	}
 }
 

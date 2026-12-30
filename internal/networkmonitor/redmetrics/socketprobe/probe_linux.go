@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bpf "github.com/cilium/ebpf"
@@ -70,6 +71,11 @@ type recvObjects interface {
 type commonObjects struct {
 	Events       *bpf.Map     `ebpf:"sr_events"`
 	RecvInflight *bpf.Map     `ebpf:"sr_recv_inflight"`
+	Lost         *bpf.Map     `ebpf:"sr_lost"`
+	Skip         *bpf.Map     `ebpf:"sr_skip"`
+	Ready        *bpf.Map     `ebpf:"sr_ready"`
+	TLSSessions  *bpf.Map     `ebpf:"sr_tls_sessions"`
+	TLSSocks     *bpf.Map     `ebpf:"sr_tls_socks"`
 	TCPSendmsg   *bpf.Program `ebpf:"sr_tcp_sendmsg"`
 	TCPClose     *bpf.Program `ebpf:"sr_tcp_close"`
 	TCPDone      *bpf.Program `ebpf:"sr_tcp_done"`
@@ -78,7 +84,8 @@ type commonObjects struct {
 func (o *commonObjects) shared() *commonObjects { return o }
 
 func (o *commonObjects) closeShared() {
-	closeAll(o.Events, o.RecvInflight, o.TCPSendmsg, o.TCPClose, o.TCPDone)
+	closeAll(o.Events, o.RecvInflight, o.Lost, o.Skip, o.Ready, o.TLSSessions, o.TLSSocks,
+		o.TCPSendmsg, o.TCPClose, o.TCPDone)
 }
 
 // tracingObjects is the variant to want: fentry and fexit run on a trampoline the
@@ -169,9 +176,20 @@ func (o *kprobeObjects) attachRecv() ([]link.Link, error) {
 // and verifies the programs the given struct names. So asking for the trampoline
 // pair on a kernel that cannot run it costs one rejected load, and the kretprobe
 // programs are never verified on a kernel that does not need them.
-func loadObjects(log logr.Logger) (recvObjects, error) {
+func loadObjects(log logr.Logger, tls bool) (recvObjects, error) {
+	spec, err := loadSocketprobe()
+	if err != nil {
+		return nil, fmt.Errorf("reading the socket probe object: %w", err)
+	}
+	if !tls {
+		// The socket programs look sessions up whether or not anything records them,
+		// and an LRU map is allocated in full when it is created.
+		spec.Maps["sr_tls_sessions"].MaxEntries = 1
+		spec.Maps["sr_tls_socks"].MaxEntries = 1
+	}
+
 	tracing := &tracingObjects{}
-	tracingErr := loadSocketprobeObjects(tracing, nil)
+	tracingErr := spec.LoadAndAssign(tracing, nil)
 	if tracingErr == nil {
 		return tracing, nil
 	}
@@ -183,7 +201,7 @@ func loadObjects(log logr.Logger) (recvObjects, error) {
 		"reason", tracingErr.Error())
 
 	kprobe := &kprobeObjects{}
-	if err := loadSocketprobeObjects(kprobe, nil); err != nil {
+	if err := spec.LoadAndAssign(kprobe, nil); err != nil {
 		return nil, fmt.Errorf("loading socket probe objects: %w", err)
 	}
 	return kprobe, nil
@@ -206,18 +224,24 @@ func closeAll(closers ...io.Closer) {
 // costs exactly nothing.
 type Probe struct {
 	log logr.Logger
+	// tls is whether SyncTLS will be used, which decides the size of its maps.
+	tls bool
 
 	mu       sync.Mutex
+	tlsState *tlsState
 	objs     recvObjects
 	links    []link.Link
 	reader   *ringbuf.Reader
 	offset   clockOffset
 	attached bool
+
+	// read counts the records taken off the ring buffer, for Stats.
+	read atomic.Uint64
 }
 
-// New builds an unattached probe.
-func New(log logr.Logger) *Probe {
-	return &Probe{log: log.WithName("service_request_probe")}
+// New builds an unattached probe. tls makes room for SyncTLS.
+func New(log logr.Logger, tls bool) *Probe {
+	return &Probe{log: log.WithName("service_request_probe"), tls: tls}
 }
 
 // Attach loads the programs and attaches all of them. It is the only step that can
@@ -242,7 +266,7 @@ func (p *Probe) Attach() error {
 		return fmt.Errorf("removing memlock limit: %w", err)
 	}
 
-	objs, err := loadObjects(p.log)
+	objs, err := loadObjects(p.log, p.tls)
 	if err != nil {
 		return err
 	}
@@ -266,6 +290,13 @@ func (p *Probe) Attach() error {
 		closeLinks(links)
 		_ = objs.Close()
 		return fmt.Errorf("reading the monotonic clock: %w", err)
+	}
+
+	if err := objs.shared().Ready.Put(uint32(0), uint32(1)); err != nil {
+		_ = reader.Close()
+		closeLinks(links)
+		_ = objs.Close()
+		return fmt.Errorf("starting the socket probes: %w", err)
 	}
 
 	p.objs = objs
@@ -341,9 +372,17 @@ func captureClockOffset() (clockOffset, error) {
 
 // Run reads events until the context is cancelled or the probe is closed,
 // handing each decoded event to sink. Attach must have succeeded first.
-func (p *Probe) Run(ctx context.Context, sink func(redmetrics.SocketEvent)) error {
+//
+// sink reports whether it wants anything more from the event's connection. Once it
+// does not, the kernel stops sending that connection's bytes, and only its close
+// still arrives.
+func (p *Probe) Run(ctx context.Context, sink func(redmetrics.SocketEvent) bool) error {
 	p.mu.Lock()
 	reader, offset, attached := p.reader, p.offset, p.attached
+	var skip *bpf.Map
+	if attached {
+		skip = p.objs.shared().Skip
+	}
 	p.mu.Unlock()
 
 	if !attached || reader == nil {
@@ -366,6 +405,8 @@ func (p *Probe) Run(ctx context.Context, sink func(redmetrics.SocketEvent)) erro
 			return fmt.Errorf("reading socket events: %w", err)
 		}
 
+		p.read.Add(1)
+
 		event, ok := decodeEvent(record.RawSample, offset)
 		if !ok {
 			// A record userspace cannot read means this build's view of the event
@@ -379,8 +420,33 @@ func (p *Probe) Run(ctx context.Context, sink func(redmetrics.SocketEvent)) erro
 			}
 			continue
 		}
-		sink(event)
+		if !sink(event) && event.Path != redmetrics.SyscallClose {
+			// Best effort: without the entry the events keep coming and are thrown
+			// away here, which is only slower.
+			_ = skip.Put(event.SocketCookie, skipTuple(record.RawSample))
+		}
 	}
+}
+
+// Stats reports how many events have been read and lost since the probe attached.
+func (p *Probe) Stats() (Stats, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.attached {
+		return Stats{}, errors.New("socketprobe: not attached")
+	}
+	shared := p.objs.shared()
+
+	var perCPU []uint64
+	if err := shared.Lost.Lookup(uint32(0), &perCPU); err != nil {
+		return Stats{}, fmt.Errorf("reading the lost event count: %w", err)
+	}
+	stats := Stats{Read: p.read.Load()}
+	for _, n := range perCPU {
+		stats.Lost += n
+	}
+	return stats, nil
 }
 
 // Close detaches the programs and releases the ring buffer. It is safe to call
@@ -398,6 +464,8 @@ func (p *Probe) Close() error {
 		_ = p.reader.Close()
 		p.reader = nil
 	}
+	p.tlsState.close()
+	p.tlsState = nil
 	closeLinks(p.links)
 	p.links = nil
 	if p.objs != nil {

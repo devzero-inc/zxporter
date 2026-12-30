@@ -149,6 +149,59 @@ func TestDecodeEvent_ReturnRecordIsAReceive(t *testing.T) {
 	}
 }
 
+// The TLS uprobes write the same record through the same ring buffer as the socket
+// probes; the direction byte is the only thing that says the bytes were read where
+// the application hands them to its TLS library rather than on the socket.
+//
+// The close direction is deliberately not distinct on the far side: a TLS session
+// ending and a socket closing are the same instruction to the aggregator -- release
+// this connection -- and giving them separate paths would mean every consumer of a
+// close had to remember to handle two.
+func TestDecodeEvent_TLSRecords(t *testing.T) {
+	tests := []struct {
+		name      string
+		direction uint8
+		want      redmetrics.SyscallPath
+	}{
+		{name: "tls receive", direction: dirTLSRecv, want: redmetrics.SyscallTLSRecv},
+		{name: "tls send", direction: dirTLSSend, want: redmetrics.SyscallTLSSend},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := []byte("GET /orders HTTP/1.1\r\n")
+			raw := record{
+				cookie:    0xabcd,
+				src:       v4(10, 0, 0, 7),
+				lport:     8443,
+				dst:       v4(10, 0, 1, 9),
+				dport:     54321,
+				family:    afInet,
+				direction: tc.direction,
+				trueLen:   uint32(len(payload)),
+				copyLen:   uint32(len(payload)),
+				payload:   payload,
+			}.bytes()
+
+			ev, ok := decodeEvent(raw, testOffset)
+			if !ok {
+				t.Fatal("decodeEvent did not decode a well formed record")
+			}
+			if ev.Path != tc.want {
+				t.Errorf("path = %v, want %v", ev.Path, tc.want)
+			}
+			// The tuple is the connection's identity on both paths, and it is what
+			// lets a TLS observation and the socket's own close find the same entry.
+			if ev.SocketCookie != 0xabcd || ev.LocalPort != 8443 || ev.RemotePort != 54321 {
+				t.Errorf("cookie/ports = %#x %d/%d, want 0xabcd 8443/54321",
+					ev.SocketCookie, ev.LocalPort, ev.RemotePort)
+			}
+			if got, want := ev.LocalAddr.String(), "10.0.0.7"; got != want {
+				t.Errorf("local address = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 // A close record carries no bytes. It is still a record about a real connection, so
 // its tuple has to decode exactly like a data record's -- that is the whole reason
 // the close probe reads the socket the same way, and it is what lets the aggregator
@@ -383,7 +436,7 @@ func TestDecodeEvent_RejectsRecordsItCannotRead(t *testing.T) {
 			name: "unknown direction",
 			raw: record{
 				src: v4(10, 0, 0, 7), dst: v4(10, 0, 1, 9),
-				family: afInet, direction: dirClose + 1, trueLen: 8,
+				family: afInet, direction: dirTLSRecv + 1, trueLen: 8,
 			}.bytes(),
 		},
 	}
@@ -423,5 +476,39 @@ func TestClockOffset_ToWall(t *testing.T) {
 func TestClockOffset_ZeroOffsetYieldsZeroTime(t *testing.T) {
 	if got := (clockOffset{}).toWall(12345); !got.IsZero() {
 		t.Errorf("toWall on a zero offset = %s, want the zero time", got)
+	}
+}
+
+// The kernel compares these bytes with the live socket, so a field in the wrong
+// place never matches and the connection's traffic keeps filling the ring buffer.
+func TestSkipTuple_MatchesTheProgramsLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		direction byte
+		wantTLS   byte
+	}{
+		{"socket bytes", dirRecv, 0},
+		{"plaintext received", dirTLSRecv, 1},
+		{"plaintext sent", dirTLSSend, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := make([]byte, recordHeaderSize)
+			for i := range raw {
+				raw[i] = byte(i)
+			}
+			raw[54] = tc.direction
+
+			got := skipTuple(raw)
+
+			want := [40]byte{}
+			copy(want[0:], raw[16:32])  // saddr
+			copy(want[16:], raw[32:48]) // daddr
+			copy(want[32:], raw[50:52]) // lport
+			copy(want[34:], raw[52:54]) // dport
+			want[38] = tc.wantTLS
+			if got != want {
+				t.Fatalf("skipTuple = %v, want %v", got, want)
+			}
+		})
 	}
 }

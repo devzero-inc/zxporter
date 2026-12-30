@@ -54,6 +54,7 @@ Kubernetes: `>=1.31.0-0`
 | config.pprofBindAddress | string | `""` |  |
 | config.pprofBlockRate | int | `0` |  |
 | config.pprofMutexFraction | int | `0` |  |
+| config.tlsCoverage | bool | `false` | Measure the requests inside HTTPS connections, not just count the connections. Needs `config.containerRedMetrics`, and sets `hostPID`. What it covers is in values.yaml. |
 | config.tokenSecretName | string | `"devzero-zxporter-token"` |  |
 | containerRedMetricsResources.limits.cpu | string | `"300m"` |  |
 | containerRedMetricsResources.limits.memory | string | `"384Mi"` |  |

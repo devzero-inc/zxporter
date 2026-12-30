@@ -36,6 +36,13 @@ func TestObjectContainsEveryProgramTheLoaderAttaches(t *testing.T) {
 		// matches nothing, and the connection leaks until the idle sweep. See the
 		// comment on the program in c/socketprobe.c.
 		"sr_tcp_done": {bpf.Kprobe, "tcp_done"},
+		// The TLS programs are attached by file offset, so the names here are labels.
+		"sr_tls_set_fd":     {bpf.Kprobe, "SSL_set_fd"},
+		"sr_tls_free":       {bpf.Kprobe, "SSL_free"},
+		"sr_tls_rw":         {bpf.Kprobe, "SSL_rw"},
+		"sr_tls_rw_ex":      {bpf.Kprobe, "SSL_rw_ex"},
+		"sr_tls_read_exit":  {bpf.Kprobe, "SSL_read"},
+		"sr_tls_write_exit": {bpf.Kprobe, "SSL_write"},
 	}
 
 	for name, w := range want {

@@ -259,29 +259,332 @@ func TestDecodeGoesOpaqueWhenAMessageBoundaryWasTruncated(t *testing.T) {
 	}
 }
 
-// TestDecodeGoesOpaqueOnAChunkedBody pins the framing limit. A chunked response is
-// accounted for -- it answered its request -- but the decoder cannot find where the
-// body ends without reading it, so the connection stops being decoded there.
-func TestDecodeGoesOpaqueOnAChunkedBody(t *testing.T) {
-	clock := &fakeClock{now: at(t, 0)}
-	agg := newTestAggregator(clock, testPods())
+// TestDecodeReadsPastABodyOfUnknownLength pins the boundary a message without a
+// readable length still has: the other half of the connection. Each case is one
+// exchange with such a message, and an ordinary one after it that must be read too.
+func TestDecodeReadsPastABodyOfUnknownLength(t *testing.T) {
+	bigHeader := "X-Token: " + strings.Repeat("t", 4*1024)
+	chunks := []byte("5\r\nhello\r\n0\r\n\r\n")
 
-	agg.Observe(reqAt(1, at(t, 0), request("GET", "/stream", "")))
-	agg.Observe(respAt(1, at(t, 5*time.Millisecond),
-		headers("HTTP/1.1 200 OK", "Transfer-Encoding: chunked")))
-	agg.Observe(reqAt(1, at(t, 50*time.Millisecond), request("GET", "/after", "")))
+	cases := []struct {
+		name   string
+		events []SocketEvent
+	}{
+		{"a chunked response over several sends", []SocketEvent{
+			reqAt(1, at(t, 0), request("GET", "/", "")),
+			respAt(1, at(t, 5*time.Millisecond), headers("HTTP/1.1 503 Unavailable", "Transfer-Encoding: chunked")),
+			respAt(1, at(t, 6*time.Millisecond), chunks),
+		}},
+		{"a chunked request over several reads", []SocketEvent{
+			reqAt(1, at(t, 0), headers("POST / HTTP/1.1", "Host: x", "Transfer-Encoding: chunked")),
+			reqAt(1, at(t, time.Millisecond), chunks),
+			respAt(1, at(t, 5*time.Millisecond), response(503, "no")),
+		}},
+		{"request headers past the copy limit", []SocketEvent{
+			truncate(reqAt(1, at(t, 0), headers("GET / HTTP/1.1", bigHeader)), PayloadCap),
+			respAt(1, at(t, 5*time.Millisecond), response(503, "no")),
+		}},
+		{"response headers past the copy limit", []SocketEvent{
+			reqAt(1, at(t, 0), request("GET", "/", "")),
+			truncate(respAt(1, at(t, 5*time.Millisecond), headers("HTTP/1.1 503 Unavailable", bigHeader)), PayloadCap),
+			respAt(1, at(t, 6*time.Millisecond), []byte("body")),
+		}},
+	}
 
-	item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
 
-	if item.RequestCount != 1 {
-		t.Fatalf("request_count = %d, want 1", item.RequestCount)
+			for _, ev := range tc.events {
+				agg.Observe(ev)
+			}
+			agg.Observe(reqAt(1, at(t, 50*time.Millisecond), request("GET", "/after", "")))
+			agg.Observe(respAt(1, at(t, 53*time.Millisecond), response(200, "ok")))
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+
+			if item.RequestCount != 2 || item.ErrorCount != 1 || item.ConnCount != 0 {
+				t.Fatalf("requests/errors/conns = %d/%d/%d, want 2/1/0", item.RequestCount, item.ErrorCount, item.ConnCount)
+			}
+			if want := uint64(8 * time.Millisecond.Microseconds()); item.DurationSumUs != want {
+				t.Fatalf("duration_sum_us = %d, want %d", item.DurationSumUs, want)
+			}
+		})
 	}
-	if want := uint64(5 * time.Millisecond.Microseconds()); item.DurationSumUs != want {
-		t.Fatalf("duration_sum_us = %d, want %d: the chunked response still answered its request", item.DurationSumUs, want)
+}
+
+// TestDecodeGoesOpaqueWhenABodyOfUnknownLengthIsPipelined pins where that boundary
+// stops being one. With a second request already sent, nothing on the request half
+// marks where the first answer ends, and the second answer would be paired with a
+// later request.
+func TestDecodeGoesOpaqueWhenABodyOfUnknownLengthIsPipelined(t *testing.T) {
+	chunked := headers("HTTP/1.1 200 OK", "Transfer-Encoding: chunked")
+
+	cases := []struct {
+		name   string
+		events []SocketEvent
+	}{
+		{"both requests before the first answer", []SocketEvent{
+			reqAt(1, at(t, 0), request("GET", "/a", "")),
+			reqAt(1, at(t, time.Millisecond), request("GET", "/b", "")),
+			respAt(1, at(t, 5*time.Millisecond), chunked),
+			respAt(1, at(t, 6*time.Millisecond), response(200, "b")),
+		}},
+		{"the second request during the first answer", []SocketEvent{
+			reqAt(1, at(t, 0), request("GET", "/a", "")),
+			respAt(1, at(t, 5*time.Millisecond), chunked),
+			reqAt(1, at(t, 6*time.Millisecond), request("GET", "/b", "")),
+			respAt(1, at(t, 7*time.Millisecond), []byte("5\r\nhello\r\n0\r\n\r\n")),
+			respAt(1, at(t, 8*time.Millisecond), response(200, "b")),
+		}},
 	}
-	if item.ConnCount != 1 {
-		t.Fatalf("conn_count = %d, want 1", item.ConnCount)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
+
+			for _, ev := range tc.events {
+				agg.Observe(ev)
+			}
+			agg.Observe(reqAt(1, at(t, 50*time.Millisecond), request("GET", "/c", "")))
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+
+			if item.RequestCount != 1 || item.ConnCount != 1 {
+				t.Fatalf("requests/conns = %d/%d, want 1/1", item.RequestCount, item.ConnCount)
+			}
+			if want := uint64(5 * time.Millisecond.Microseconds()); item.DurationSumUs != want {
+				t.Fatalf("duration_sum_us = %d, want %d: only the first answer is certain", item.DurationSumUs, want)
+			}
+		})
 	}
+}
+
+// TestDecodeGoesOpaqueWhenABoundaryCannotBeProved pins the messages that would
+// otherwise vanish into a half being passed over, and leave the answers that follow
+// them paired with the wrong requests. Nothing on these connections was certain by the
+// time they were given up on, so nothing is counted.
+func TestDecodeGoesOpaqueWhenABoundaryCannotBeProved(t *testing.T) {
+	upload := headers("POST /a HTTP/1.1", "Host: x", "Transfer-Encoding: chunked")
+	next := request("GET", "/b", "")
+	hints := headers("HTTP/1.1 103 Early Hints", "Link: "+strings.Repeat("l", 4*1024))
+
+	cases := []struct {
+		name   string
+		events []SocketEvent
+	}{
+		{"a request sent behind a chunked one", []SocketEvent{
+			reqAt(1, at(t, 0), upload),
+			reqAt(1, at(t, time.Millisecond), []byte("5\r\nhello\r\n0\r\n\r\n")),
+			reqAt(1, at(t, 2*time.Millisecond), next),
+		}},
+		{"a request sent in the same write as the last chunk", []SocketEvent{
+			reqAt(1, at(t, 0), upload),
+			reqAt(1, at(t, time.Millisecond), append([]byte("5\r\nhello\r\n0\r\n\r\n"), next...)),
+		}},
+		{"early hints too long to copy", []SocketEvent{
+			reqAt(1, at(t, 0), next),
+			truncate(respAt(1, at(t, time.Millisecond), hints), PayloadCap),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
+
+			for _, ev := range tc.events {
+				agg.Observe(ev)
+			}
+			agg.Observe(respAt(1, at(t, 5*time.Millisecond), response(200, "a")))
+			agg.Observe(reqAt(1, at(t, 6*time.Millisecond), request("GET", "/c", "")))
+			agg.Observe(respAt(1, at(t, 7*time.Millisecond), response(503, "b")))
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+
+			if item.RequestCount != 0 || item.ConnCount != 1 {
+				t.Fatalf("requests/conns = %d/%d, want 0/1", item.RequestCount, item.ConnCount)
+			}
+		})
+	}
+}
+
+// TestDecodeReadsAHeaderBlockSplitAcrossReads pins the commonest way a request
+// arrives in pieces. Go's net/http reads one byte ahead while a handler runs, so on
+// a keep-alive connection the next request is often "G" and then the rest. Its
+// latency starts at that first byte.
+func TestDecodeReadsAHeaderBlockSplitAcrossReads(t *testing.T) {
+	for _, first := range []int{1, 3, 20} {
+		clock := &fakeClock{now: at(t, 0)}
+		agg := newTestAggregator(clock, testPods())
+		req, resp := request("GET", "/split", ""), response(200, "ok")
+
+		// Twice, because the first request on a connection takes a different path.
+		for i := range 2 {
+			base := time.Duration(i) * 100 * time.Millisecond
+			agg.Observe(reqAt(1, at(t, base), req[:first]))
+			agg.Observe(reqAt(1, at(t, base+4*time.Millisecond), req[first:]))
+			agg.Observe(respAt(1, at(t, base+10*time.Millisecond), resp[:first]))
+			agg.Observe(respAt(1, at(t, base+12*time.Millisecond), resp[first:]))
+		}
+
+		item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+
+		if item.RequestCount != 2 || item.ConnCount != 0 {
+			t.Fatalf("split at %d: requests/conns = %d/%d, want 2/0", first, item.RequestCount, item.ConnCount)
+		}
+		if want := uint64(20 * time.Millisecond.Microseconds()); item.DurationSumUs != want {
+			t.Fatalf("split at %d: duration_sum_us = %d, want %d", first, item.DurationSumUs, want)
+		}
+	}
+}
+
+// TestDecodeResumesWhenAResponseBodyWasNeverSeen pins sendfile on kernels before 6.5,
+// which sends a file without calling tcp_sendmsg. The headers promise bytes that never
+// arrive here, and counting them off would swallow the responses after them. A client
+// that really did send its next request mid-body must still have that body passed over.
+func TestDecodeResumesWhenAResponseBodyWasNeverSeen(t *testing.T) {
+	file := headers("HTTP/1.1 200 OK", "Content-Length: 5000")
+
+	answer := response(503, "no")
+	long := headers("HTTP/1.1 503 Unavailable", "Content-Length: 0", "Link: "+strings.Repeat("l", 4*1024))
+
+	cases := []struct {
+		name string
+		rest []SocketEvent
+	}{
+		{"the body never crossed tcp_sendmsg", []SocketEvent{
+			respAt(1, at(t, 23*time.Millisecond), answer),
+		}},
+		{"the body never crossed and the answer came in pieces", []SocketEvent{
+			respAt(1, at(t, 23*time.Millisecond), answer[:6]),
+			respAt(1, at(t, 24*time.Millisecond), answer[6:]),
+		}},
+		{"the body never crossed and the answer's headers were too long to copy", []SocketEvent{
+			truncate(respAt(1, at(t, 23*time.Millisecond), long), PayloadCap),
+		}},
+		{"the body followed the next request", []SocketEvent{
+			respAt(1, at(t, 21*time.Millisecond), []byte(strings.Repeat("b", 5000))),
+			respAt(1, at(t, 23*time.Millisecond), answer),
+		}},
+		{"the body followed the next request and began like an answer", []SocketEvent{
+			respAt(1, at(t, 21*time.Millisecond), []byte("HTTP")),
+			respAt(1, at(t, 22*time.Millisecond), []byte(strings.Repeat("b", 4996))),
+			respAt(1, at(t, 23*time.Millisecond), answer),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
+
+			agg.Observe(reqAt(1, at(t, 0), request("GET", "/file", "")))
+			agg.Observe(respAt(1, at(t, 2*time.Millisecond), file))
+			agg.Observe(reqAt(1, at(t, 20*time.Millisecond), request("GET", "/after", "")))
+			for _, ev := range tc.rest {
+				agg.Observe(ev)
+			}
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+
+			if item.RequestCount != 2 || item.ErrorCount != 1 || item.ConnCount != 0 {
+				t.Fatalf("requests/errors/conns = %d/%d/%d, want 2/1/0", item.RequestCount, item.ErrorCount, item.ConnCount)
+			}
+			if want := uint64(5 * time.Millisecond.Microseconds()); item.DurationSumUs != want {
+				t.Fatalf("duration_sum_us = %d, want %d", item.DurationSumUs, want)
+			}
+		})
+	}
+}
+
+// A TLS-covered connection is the same connection read in a different place, so the
+// two sources of bytes meet under one key. Each case is what happens around the
+// moment one takes over from the other.
+func TestObserveReadsATLSConnectionFromItsPlaintext(t *testing.T) {
+	plaintext := func(ev SocketEvent) SocketEvent {
+		if ev.Path == SyscallRecv {
+			ev.Path = SyscallTLSRecv
+		} else {
+			ev.Path = SyscallTLSSend
+		}
+		return ev
+	}
+	exchange := func(from time.Duration) []SocketEvent {
+		return []SocketEvent{
+			plaintext(reqAt(1, at(t, from), request("GET", "/", ""))),
+			// The body is still to come, so bytes that are not it would pass for it.
+			plaintext(respAt(1, at(t, from+5*time.Millisecond), headers("HTTP/1.1 503 No", "Content-Length: 500"))),
+		}
+	}
+	hello := []byte{0x16, 0x03, 0x01, 0x02, 0x00}
+
+	cases := []struct {
+		name                     string
+		events                   []SocketEvent
+		wantRequests, wantOpaque uint64
+		wantLastStillWanted      bool
+	}{
+		{"measured when it was covered from the start", exchange(0), 1, 0, true},
+		{"measured, and counted opaque once, when ciphertext came first",
+			append([]SocketEvent{reqAt(1, at(t, 0), hello)}, exchange(10*time.Millisecond)...), 1, 1, true},
+		{"counted opaque once when ciphertext came first and its session is then lost",
+			append(append([]SocketEvent{reqAt(1, at(t, 0), hello)}, exchange(10*time.Millisecond)...),
+				respAt(1, at(t, 20*time.Millisecond), hello)), 1, 1, false},
+		{"measured until its session is lost",
+			append(exchange(0), respAt(1, at(t, 10*time.Millisecond), hello)), 1, 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
+
+			var wanted bool
+			for _, ev := range tc.events {
+				wanted = agg.Observe(ev)
+			}
+			if wanted != tc.wantLastStillWanted {
+				t.Errorf("last Observe = %v, want %v", wanted, tc.wantLastStillWanted)
+			}
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+			if item.RequestCount != tc.wantRequests || item.ErrorCount != tc.wantRequests || item.ConnCount != tc.wantOpaque {
+				t.Fatalf("requests/errors/opaque = %d/%d/%d, want %d/%d/%d", item.RequestCount, item.ErrorCount,
+					item.ConnCount, tc.wantRequests, tc.wantRequests, tc.wantOpaque)
+			}
+		})
+	}
+}
+
+// TestObserveSaysWhetherAConnectionIsStillWanted pins what lets the kernel stop
+// sending a connection's bytes. Saying no too early loses requests; never saying it
+// fills the ring buffer with traffic nothing reads.
+func TestObserveSaysWhetherAConnectionIsStillWanted(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   SocketEvent
+		want bool
+	}{
+		{"wanted when it carries a request", reqAt(1, at(t, 0), request("GET", "/", "")), true},
+		{"not wanted when it is outbound", respAt(1, at(t, 0), request("GET", "/", "")), false},
+		{"not wanted when it can't be read", reqAt(1, at(t, 0), []byte{0x16, 0x03, 0x01}), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agg := newTestAggregator(&fakeClock{now: at(t, 0)}, testPods())
+			if got := agg.Observe(tc.ev); got != tc.want {
+				t.Fatalf("Observe = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("wanted when the connection table is full", func(t *testing.T) {
+		agg := NewAggregator(Config{MaxConnections: 1}, &fakeClock{now: at(t, 0)}, testPods(), logr.Discard())
+		agg.Observe(reqAt(1, at(t, 0), request("GET", "/", "")))
+		if !agg.Observe(reqAt(2, at(t, 0), request("GET", "/", ""))) {
+			t.Fatal("Observe = false, want true: there may be room by its next event")
+		}
+	})
 }
 
 // TestDecodeCountsAnUnansweredRequestWithoutALatency pins the asymmetry that lets
