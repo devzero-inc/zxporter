@@ -92,6 +92,10 @@ type http2Conn struct {
 	// all the client has opened before (RFC 9113 5.1.1), so this is what tells a
 	// new request apart from a second block on a stream already accounted for.
 	maxStarted uint32
+
+	// prefaceDue is set while the client's preface has still to arrive, on a connection
+	// recognised by the server's settings.
+	prefaceDue bool
 }
 
 func newHTTP2Conn() *http2Conn {
@@ -180,6 +184,20 @@ func (a *Aggregator) sniffLocked(c *connection, ev SocketEvent, payload []byte) 
 func (a *Aggregator) decodeHTTP2Locked(c *connection, which role, ev SocketEvent, payload []byte) {
 	hs := c.stream(which)
 	buf, trueLen := joinCarry(hs, payload, uint64(ev.TrueLen))
+	if which == roleRequest && c.h2.prefaceDue && trueLen > 0 {
+		n := min(len(buf), len(http2Preface))
+		switch {
+		case string(buf[:n]) != string(http2Preface[:n]):
+			a.goOpaqueLocked(c, ev.Timestamp)
+			return
+		case n < len(http2Preface):
+			a.holdLocked(c, hs, ev, buf, 0, trueLen)
+			return
+		}
+		c.h2.prefaceDue = false
+		a.releaseLocked(&hs.carry)
+		buf, trueLen = buf[n:], trueLen-uint64(n)
+	}
 	a.walkHTTP2Locked(c, which, ev, buf, trueLen)
 }
 
@@ -496,6 +514,17 @@ type frameHeader struct {
 	kind     uint8
 	flags    uint8
 	streamID uint32
+}
+
+// startsWithServerSettings reports whether bytes sent on a connection are an HTTP/2
+// server's opening: a SETTINGS frame that is not an acknowledgement. A client also
+// opens with SETTINGS, but its preface comes first.
+func startsWithServerSettings(sent []byte) bool {
+	if len(sent) < frameHeaderLen {
+		return false
+	}
+	h := parseFrameHeader(sent)
+	return h.kind == frameSettings && h.flags == 0 && h.streamID == 0 && h.length%6 == 0
 }
 
 // parseFrameHeader reads a frame header from the start of b, which the caller has

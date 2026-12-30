@@ -875,3 +875,70 @@ func TestHTTP2GoesOpaqueWhenTheBufferBudgetIsExhausted(t *testing.T) {
 		t.Fatalf("buffered = %d, want 0 after the connection went opaque", agg.buffered)
 	}
 }
+
+// An HTTP/2 server may write its SETTINGS before it reads anything, and Go's always
+// does. On a port nothing has been received on yet, only those bytes tell it from a
+// client.
+func TestHTTP2MeasuresAConnectionTheServerSpokeFirstOn(t *testing.T) {
+	const raised = 8192
+	settings := frame(frameSettings, 0, 0, binary.BigEndian.AppendUint32([]byte{0, byte(settingHeaderTableSize)}, raised))
+	for name, send := range map[string]func(uint64, time.Time, []byte) SocketEvent{"socket": respAt, "TLS": tlsRespAt} {
+		t.Run(name, func(t *testing.T) {
+			recv := reqAt
+			if name == "TLS" {
+				recv = tlsReqAt
+			}
+			clock := &fakeClock{now: at(t, 0)}
+			agg := newTestAggregator(clock, testPods())
+			client, server := newH2Encoder(), newH2Encoder()
+			// The client uses the larger table the server's settings allow.
+			client.enc.SetMaxDynamicTableSizeLimit(raised)
+			client.enc.SetMaxDynamicTableSize(raised)
+
+			if !agg.Observe(send(1, at(t, 0), settings)) {
+				t.Fatal("the connection was given up on at the server's settings")
+			}
+			// The preface arrives in two pieces.
+			agg.Observe(recv(1, at(t, time.Millisecond), preface()[:10]))
+			agg.Observe(recv(1, at(t, time.Millisecond), concat(preface()[10:], frame(frameSettings, 0, 0, nil), grpcRequest(t, client, 1, "/Shop/Get"))))
+			agg.Observe(send(1, at(t, 2*time.Millisecond), frame(frameSettings, 1, 0, nil)))
+			agg.Observe(send(1, at(t, 6*time.Millisecond), grpcResponse(t, server, 1, "0")))
+
+			item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+			if item.RequestCount != 1 || item.ConnCount != 0 {
+				t.Fatalf("got %d requests and %d opaque connections, want 1 and 0", item.RequestCount, item.ConnCount)
+			}
+			if want := uint64(5000); item.DurationMaxUs != want {
+				t.Fatalf("duration_max_us = %d, want %d", item.DurationMaxUs, want)
+			}
+		})
+	}
+}
+
+// Without the preface, what follows a server's settings cannot be read as HTTP/2.
+func TestHTTP2GoesOpaqueWhenTheClientNeverSendsItsPreface(t *testing.T) {
+	clock := &fakeClock{now: at(t, 0)}
+	agg := newTestAggregator(clock, testPods())
+
+	agg.Observe(respAt(1, at(t, 0), frame(frameSettings, 0, 0, nil)))
+	agg.Observe(reqAt(1, at(t, time.Millisecond), request("GET", "/", "")))
+
+	item := flushOne(t, agg, clock, at(t, time.Minute+5*time.Second))
+	if item.RequestCount != 0 || item.ConnCount != 1 {
+		t.Fatalf("got %d requests and %d opaque connections, want 0 and 1", item.RequestCount, item.ConnCount)
+	}
+}
+
+// A client's first bytes are the preface, so sending it first still means outbound.
+func TestHTTP2IgnoresAConnectionTheClientSideOpened(t *testing.T) {
+	clock := &fakeClock{now: at(t, 0)}
+	agg := newTestAggregator(clock, testPods())
+
+	if agg.Observe(onPort(respAt(1, at(t, 0), concat(preface(), frame(frameSettings, 0, 0, nil))), 40000)) {
+		t.Fatal("still wants an outbound connection's events")
+	}
+	clock.set(at(t, time.Minute+5*time.Second))
+	if items := agg.Flush(); len(items) != 0 {
+		t.Fatalf("got %+v, want an outbound HTTP/2 connection ignored", items)
+	}
+}

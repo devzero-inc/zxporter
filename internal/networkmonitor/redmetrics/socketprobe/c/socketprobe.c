@@ -70,6 +70,11 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 // the only reason the fallback still exists.
 static long (*bpf_get_func_ret)(void *ctx, __u64 *value) = (void *) 184;
 
+// bpf_get_func_arg is helper 183, from the same kernel release. It returns an error for
+// an argument the function does not have, where naming that argument in BPF_PROG makes
+// the kernel refuse to load the program.
+static long (*bpf_get_func_arg)(void *ctx, __u32 n, __u64 *value) = (void *) 183;
+
 #ifndef statfunc
 #define statfunc static __always_inline
 #endif
@@ -424,7 +429,13 @@ statfunc void sr_copy_payload(struct sr_event_hdr *hdr, __u8 *payload, const __u
 		avail = cap;
 		err = bpf_probe_read_user(payload, cap, (const void *)buf);
 	} else {
-		err = bpf_probe_read_user(payload, (__u32)avail & (cap - 1), (const void *)buf);
+		// The mask is what bounds the length for the verifier, up to at least 6.6. The
+		// compiler can see it changes nothing here and drops it, unless the value is
+		// hidden from it first.
+		__u32 n = (__u32)avail;
+		asm volatile("" : "+r"(n));
+		n &= cap - 1;
+		err = bpf_probe_read_user(payload, n, (const void *)buf);
 	}
 
 	if (err == 0)
@@ -664,6 +675,11 @@ int BPF_KPROBE(sr_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
 //
 //	before: (sk, msg, len, nonblock, flags, addr_len)
 //	since:  (sk, msg, len, flags, addr_len)
+//	some:   (sk, msg, len, flags)
+//
+// The last is Ubuntu's 7.0 kernel for AWS, while upstream 7.0 still has addr_len, so
+// the kernel version does not say which one a node has. A caller passes 0 for an
+// argument that is not there.
 //
 // Testing both needs no version check, because the other one can't have the bit:
 // nonblock is 0 or MSG_DONTWAIT, and addr_len is an int pointer, aligned to 4.
@@ -701,12 +717,17 @@ statfunc void sr_recv_end(long ret)
 	sr_emit((struct sock *)saved.sk, SR_DIR_RECV, (__u64)ret, saved.buf, saved.buf_len);
 }
 
-// tcp_recvmsg has gained and lost trailing parameters across kernel versions, and
-// BPF_PROG reads them positionally. sk and msg are at indices 0 and 1 under every
-// variant; the fourth and fifth differ, and sr_recv_begin says how it reads them.
+// tcp_recvmsg has gained and lost trailing parameters across kernel versions. sk and
+// msg are at indices 0 and 1 under every variant, so BPF_PROG can name them. The fourth
+// and fifth may not exist, so they are asked for; sr_recv_begin says how it reads them.
 SEC("fentry/tcp_recvmsg")
-int BPF_PROG(sr_tcp_recvmsg_fentry, struct sock *sk, struct msghdr *msg, size_t len, __u64 arg4, __u64 arg5)
+int BPF_PROG(sr_tcp_recvmsg_fentry, struct sock *sk, struct msghdr *msg)
 {
+	__u64 arg4 = 0, arg5 = 0;
+
+	bpf_get_func_arg(ctx, 3, &arg4);
+	if (bpf_get_func_arg(ctx, 4, &arg5) != 0)
+		arg5 = 0;
 	sr_recv_begin(sk, msg, arg4, arg5);
 	return 0;
 }
@@ -730,8 +751,8 @@ int BPF_PROG(sr_tcp_recvmsg_fexit)
 // The fallback pair, for kernels without BTF trampolines or without helper 184. It
 // is attached with an explicit maxactive rather than the default ten -- see
 // retprobeMaxActive in probe_linux.go -- which does not make the pool unexhaustible,
-// only large enough to cover the same number of concurrent receives the in-flight
-// map itself can hold.
+// only as large as the kernel allows. The kernels that need this pair all have a fifth
+// argument, so reading its register is safe here.
 SEC("kprobe/tcp_recvmsg")
 int BPF_KPROBE(sr_tcp_recvmsg_entry, struct sock *sk, struct msghdr *msg, size_t len, __u64 arg4, __u64 arg5)
 {
