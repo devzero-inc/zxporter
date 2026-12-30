@@ -42,6 +42,10 @@ var rbacVariants = map[string][]string{
 	"GPU runtime off": {
 		"--set", "global.gpuRuntime.mode=default",
 	},
+	"custom ConfigMaps": {
+		"--set-json",
+		`zxporter.customConfigMaps=[{"allNamespaces":true,"namePattern":"*"},{"namespaces":["a"],"names":["x"]}]`,
+	},
 }
 
 var readVerbs = []string{"get", "list", "watch"}

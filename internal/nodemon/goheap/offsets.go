@@ -39,10 +39,12 @@ const ProbeSymbol = "runtime.(*gcControllerState).resetLive"
 
 // OffsetsFor returns the offsets for a Go toolchain version as embedded in a
 // binary's build info, with or without the "go" prefix: "go1.26.3",
-// "1.26.3", "1.26" or "go1.22.5 X:boringcrypto". GOEXPERIMENT suffixes are
-// accepted, since no experiment has moved the two fields probed (offsets 0
-// and 8 in every release in the table). Development builds and pre-releases
-// are not: their runtime is not the one the table was generated from.
+// "1.26.3", "1.26", "go1.22.5 X:boringcrypto" or "go1.26.9-X:jsonv2": Go
+// separates a GOEXPERIMENT suffix with a space or a dash, depending on the
+// release. The suffixes are accepted, since no experiment has moved the two
+// fields probed (offsets 0 and 8 in every release in the table). Development
+// builds and pre-releases are not: their runtime is not the one the table was
+// generated from.
 func OffsetsFor(goVersion string) (Offsets, bool) {
 	minor, ok := goMinor(goVersion)
 	if !ok {
@@ -56,7 +58,7 @@ func OffsetsFor(goVersion string) (Offsets, bool) {
 // that is not exactly 1.N or 1.N.P (an optional GOEXPERIMENT suffix aside).
 func goMinor(v string) (string, bool) {
 	v = strings.TrimPrefix(v, "go")
-	if i := strings.IndexByte(v, ' '); i >= 0 {
+	if i := strings.IndexAny(v, " -"); i >= 0 {
 		if !strings.HasPrefix(v[i+1:], "X:") {
 			return "", false
 		}

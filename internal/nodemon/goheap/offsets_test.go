@@ -17,10 +17,13 @@ func TestOffsetsFor_FindsOnlyReleasesOfATabledMinor(t *testing.T) {
 		{"1.21", true},
 		{"1.21.0", true},
 		{"go1.22.5 X:boringcrypto", true},
+		{"go1.26.9-X:jsonv2", true},
+		{"1.26.9-X:jsonv2,synctest", true},
 		{"1.20.14", false},   // before the table
 		{"1.99.0", false},    // a release newer than the table
 		{"1.26rc1", false},   // pre-release
 		{"1.26.3-rc", false}, // not a release patch number
+		{"1.26rc1-X:jsonv2", false},
 		{"devel go1.27-0a1b2c3 Tue Dec 1 2026", false},
 		{"1.26.3 extra", false}, // a suffix that is not a GOEXPERIMENT list
 		{"2.1.0", false},
