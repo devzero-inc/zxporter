@@ -288,7 +288,11 @@ func NewAggregator(cfg Config, clock Clock, pods PodLookup, log logr.Logger) *Ag
 // Observe files one socket observation. It is safe for concurrent use and is on
 // the probe's hot path, so the expensive work -- pod lookup and port
 // attribution -- happens once per connection and never again.
-func (a *Aggregator) Observe(ev SocketEvent) {
+//
+// It reports whether later events on the connection can still add anything. False
+// is final for as long as the connection lives, so the probe may stop sending them;
+// its close is still needed.
+func (a *Aggregator) Observe(ev SocketEvent) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -303,7 +307,17 @@ func (a *Aggregator) Observe(ev SocketEvent) {
 		if ok {
 			a.closeLocked(key, conn, ev.Timestamp)
 		}
-		return
+		return false
+	}
+
+	countedOpaque := false
+	if ok && ev.Path.isTLS() && !conn.tls {
+		// Bytes crossed the socket before its TLS session was bound to it: a PROXY
+		// protocol header, or a connection that upgraded. Whatever was concluded from
+		// them says nothing about the plaintext, so it starts over.
+		countedOpaque = conn.countedOpaque
+		a.closeLocked(key, conn, ev.Timestamp)
+		ok = false
 	}
 
 	if !ok {
@@ -313,9 +327,11 @@ func (a *Aggregator) Observe(ev SocketEvent) {
 				a.log.Info("container RED metrics connection table full, dropping new connections",
 					"max_connections", a.cfg.MaxConnections)
 			}
-			return
+			// Still wanted: the table may have room by its next event.
+			return true
 		}
 		conn = a.trackLocked(ev)
+		conn.countedOpaque = countedOpaque
 		a.conns[key] = conn
 	}
 	conn.lastSeen = ev.Timestamp
@@ -323,11 +339,18 @@ func (a *Aggregator) Observe(ev SocketEvent) {
 	// An ignored connection has nothing to measure and an opaque one has nothing
 	// left to read; both are kept in the table so that neither conclusion is reached
 	// twice, and so a resumed connection is not counted again.
-	if conn.state == stateIgnored || conn.state == stateOpaque {
-		return
+	if !conn.readable() {
+		return false
+	}
+	if conn.tls && !ev.Path.isTLS() {
+		// The kernel sends a covered connection's ciphertext only once it has lost the
+		// session, so there is no more plaintext to come.
+		a.goOpaqueLocked(conn, ev.Timestamp)
+		return false
 	}
 
 	a.decodeLocked(conn, ev)
+	return conn.readable()
 }
 
 // trackLocked decides, once, what a newly seen connection is worth measuring.
@@ -365,9 +388,9 @@ func (a *Aggregator) trackLocked(ev SocketEvent) *connection {
 	// NOT to decode, so a connection that reaches the end of this function is one the
 	// decoder will read -- as soon as its first bytes say which protocol to read it
 	// as.
-	conn := &connection{lastSeen: ev.Timestamp, state: stateNew}
+	conn := &connection{lastSeen: ev.Timestamp, state: stateNew, tls: ev.Path.isTLS()}
 
-	if ev.Path == SyscallRecv {
+	if ev.Path.isRecv() {
 		container, ok := a.attribute(ev)
 		if !ok {
 			conn.state = stateIgnored

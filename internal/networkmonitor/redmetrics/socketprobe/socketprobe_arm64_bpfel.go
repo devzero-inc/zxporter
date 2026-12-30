@@ -8,15 +8,78 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
 
 type socketprobeSrInflight struct {
+	_      structs.HostLayout
 	Sk     uint64
 	Buf    uint64
 	BufLen uint64
 }
+
+type socketprobeSrTlsCall struct {
+	_      structs.HostLayout
+	Ssl    uint64
+	Buf    uint64
+	LenPtr uint64
+	At     uint64
+}
+
+type socketprobeSrTlsKey struct {
+	_    structs.HostLayout
+	Ssl  uint64
+	Tgid uint32
+	Pad  uint32
+}
+
+type socketprobeSrTlsSession struct {
+	_     structs.HostLayout
+	Sk    uint64
+	Tuple socketprobeSrTuple
+}
+
+type socketprobeSrTuple struct {
+	_      structs.HostLayout
+	Saddr  [16]uint8
+	Daddr  [16]uint8
+	Lport  uint16
+	Dport  uint16
+	Family uint16
+	Tls    uint8
+	Pad    uint8
+}
+
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	socketprobeMapSrEvents                      = "sr_events"
+	socketprobeMapSrLost                        = "sr_lost"
+	socketprobeMapSrReady                       = "sr_ready"
+	socketprobeMapSrRecvInflight                = "sr_recv_inflight"
+	socketprobeMapSrSkip                        = "sr_skip"
+	socketprobeMapSrTlsCalls                    = "sr_tls_calls"
+	socketprobeMapSrTlsSessions                 = "sr_tls_sessions"
+	socketprobeMapSrTlsSocks                    = "sr_tls_socks"
+	socketprobeProgSrTcpClose                   = "sr_tcp_close"
+	socketprobeProgSrTcpDone                    = "sr_tcp_done"
+	socketprobeProgSrTcpRecvmsgEntry            = "sr_tcp_recvmsg_entry"
+	socketprobeProgSrTcpRecvmsgExit             = "sr_tcp_recvmsg_exit"
+	socketprobeProgSrTcpRecvmsgFentry           = "sr_tcp_recvmsg_fentry"
+	socketprobeProgSrTcpRecvmsgFexit            = "sr_tcp_recvmsg_fexit"
+	socketprobeProgSrTcpSendmsg                 = "sr_tcp_sendmsg"
+	socketprobeProgSrTlsFree                    = "sr_tls_free"
+	socketprobeProgSrTlsReadExit                = "sr_tls_read_exit"
+	socketprobeProgSrTlsRw                      = "sr_tls_rw"
+	socketprobeProgSrTlsRwEx                    = "sr_tls_rw_ex"
+	socketprobeProgSrTlsSetFd                   = "sr_tls_set_fd"
+	socketprobeProgSrTlsWriteExit               = "sr_tls_write_exit"
+	socketprobeVarTRACE_EVENT_FL_TRACEPOINT     = "TRACE_EVENT_FL_TRACEPOINT"
+	socketprobeVarTRACE_EVENT_FL_TRACEPOINT_BIT = "TRACE_EVENT_FL_TRACEPOINT_BIT"
+)
 
 // loadSocketprobe returns the embedded CollectionSpec for socketprobe.
 func loadSocketprobe() (*ebpf.CollectionSpec, error) {
@@ -38,7 +101,7 @@ func loadSocketprobe() (*ebpf.CollectionSpec, error) {
 //	*socketprobeMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func loadSocketprobeObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func loadSocketprobeObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := loadSocketprobe()
 	if err != nil {
 		return err
@@ -67,6 +130,12 @@ type socketprobeProgramSpecs struct {
 	SrTcpRecvmsgFentry *ebpf.ProgramSpec `ebpf:"sr_tcp_recvmsg_fentry"`
 	SrTcpRecvmsgFexit  *ebpf.ProgramSpec `ebpf:"sr_tcp_recvmsg_fexit"`
 	SrTcpSendmsg       *ebpf.ProgramSpec `ebpf:"sr_tcp_sendmsg"`
+	SrTlsFree          *ebpf.ProgramSpec `ebpf:"sr_tls_free"`
+	SrTlsReadExit      *ebpf.ProgramSpec `ebpf:"sr_tls_read_exit"`
+	SrTlsRw            *ebpf.ProgramSpec `ebpf:"sr_tls_rw"`
+	SrTlsRwEx          *ebpf.ProgramSpec `ebpf:"sr_tls_rw_ex"`
+	SrTlsSetFd         *ebpf.ProgramSpec `ebpf:"sr_tls_set_fd"`
+	SrTlsWriteExit     *ebpf.ProgramSpec `ebpf:"sr_tls_write_exit"`
 }
 
 // socketprobeMapSpecs contains maps before they are loaded into the kernel.
@@ -74,7 +143,13 @@ type socketprobeProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type socketprobeMapSpecs struct {
 	SrEvents       *ebpf.MapSpec `ebpf:"sr_events"`
+	SrLost         *ebpf.MapSpec `ebpf:"sr_lost"`
+	SrReady        *ebpf.MapSpec `ebpf:"sr_ready"`
 	SrRecvInflight *ebpf.MapSpec `ebpf:"sr_recv_inflight"`
+	SrSkip         *ebpf.MapSpec `ebpf:"sr_skip"`
+	SrTlsCalls     *ebpf.MapSpec `ebpf:"sr_tls_calls"`
+	SrTlsSessions  *ebpf.MapSpec `ebpf:"sr_tls_sessions"`
+	SrTlsSocks     *ebpf.MapSpec `ebpf:"sr_tls_socks"`
 }
 
 // socketprobeVariableSpecs contains global variables before they are loaded into the kernel.
@@ -106,13 +181,25 @@ func (o *socketprobeObjects) Close() error {
 // It can be passed to loadSocketprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type socketprobeMaps struct {
 	SrEvents       *ebpf.Map `ebpf:"sr_events"`
+	SrLost         *ebpf.Map `ebpf:"sr_lost"`
+	SrReady        *ebpf.Map `ebpf:"sr_ready"`
 	SrRecvInflight *ebpf.Map `ebpf:"sr_recv_inflight"`
+	SrSkip         *ebpf.Map `ebpf:"sr_skip"`
+	SrTlsCalls     *ebpf.Map `ebpf:"sr_tls_calls"`
+	SrTlsSessions  *ebpf.Map `ebpf:"sr_tls_sessions"`
+	SrTlsSocks     *ebpf.Map `ebpf:"sr_tls_socks"`
 }
 
 func (m *socketprobeMaps) Close() error {
 	return _SocketprobeClose(
 		m.SrEvents,
+		m.SrLost,
+		m.SrReady,
 		m.SrRecvInflight,
+		m.SrSkip,
+		m.SrTlsCalls,
+		m.SrTlsSessions,
+		m.SrTlsSocks,
 	)
 }
 
@@ -135,6 +222,12 @@ type socketprobePrograms struct {
 	SrTcpRecvmsgFentry *ebpf.Program `ebpf:"sr_tcp_recvmsg_fentry"`
 	SrTcpRecvmsgFexit  *ebpf.Program `ebpf:"sr_tcp_recvmsg_fexit"`
 	SrTcpSendmsg       *ebpf.Program `ebpf:"sr_tcp_sendmsg"`
+	SrTlsFree          *ebpf.Program `ebpf:"sr_tls_free"`
+	SrTlsReadExit      *ebpf.Program `ebpf:"sr_tls_read_exit"`
+	SrTlsRw            *ebpf.Program `ebpf:"sr_tls_rw"`
+	SrTlsRwEx          *ebpf.Program `ebpf:"sr_tls_rw_ex"`
+	SrTlsSetFd         *ebpf.Program `ebpf:"sr_tls_set_fd"`
+	SrTlsWriteExit     *ebpf.Program `ebpf:"sr_tls_write_exit"`
 }
 
 func (p *socketprobePrograms) Close() error {
@@ -146,6 +239,12 @@ func (p *socketprobePrograms) Close() error {
 		p.SrTcpRecvmsgFentry,
 		p.SrTcpRecvmsgFexit,
 		p.SrTcpSendmsg,
+		p.SrTlsFree,
+		p.SrTlsReadExit,
+		p.SrTlsRw,
+		p.SrTlsRwEx,
+		p.SrTlsSetFd,
+		p.SrTlsWriteExit,
 	)
 }
 

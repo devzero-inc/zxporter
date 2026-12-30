@@ -23,10 +23,9 @@ const (
 	ComponentNodemonCoverage = "nodemon_coverage"
 
 	// ComponentContainerRedMetrics covers the socket probe behind container RED
-	// metrics. It is registered only when the feature is switched on, and is
-	// DEREGISTERED rather than reported unhealthy when the kernel cannot support
-	// the probe -- an unsupported kernel is a node that will never report, not a
-	// node that is failing, and reporting it unhealthy would put a privileged
-	// DaemonSet into a permanent alarm state it can do nothing about.
+	// metrics. It is always reported, with its state in the "state" metadata key:
+	// a feature that is switched off, or that the node's kernel cannot carry, is
+	// HEALTHY with the reason and the remediation, because neither is a failure and
+	// both are the first thing to ask when a workload shows no request metrics.
 	ComponentContainerRedMetrics = "container_red_metrics"
 )

@@ -5,6 +5,20 @@
 {{- if and $edge (not (((.Values.global | default dict).edgeMachines | default dict).apiServer)) }}
 {{- fail "global.edgeMachines.apiServer is required when global.edgeMachines.enabled is true" }}
 {{- end }}
+{{- /* TLS coverage measures requests on connections the socket probes can only count,
+       by reading plaintext at the workload's TLS library instead of at the socket.
+       Reaching that library means resolving a path through another process's view of
+       the filesystem, which needs the node's process namespace and nothing else --
+       no mount, no capability, no volume.
+
+       It is refused rather than ignored when container RED metrics are off. There is
+       nothing for it to measure in that case, and hostPID is too large an ask to
+       grant for an effect the operator would never see: silently accepting it would
+       leave a cluster running with the node's whole process table visible to this
+       pod in exchange for nothing. */}}
+{{- if and .Values.config.tlsCoverage (not .Values.config.containerRedMetrics) }}
+{{- fail "config.tlsCoverage requires config.containerRedMetrics: TLS coverage measures RED metrics, so on its own it grants hostPID and collects nothing. Set config.containerRedMetrics=true, or leave config.tlsCoverage=false." }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -47,6 +61,11 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       hostNetwork: {{ .Values.hostNetwork }}
+      {{- if .Values.config.tlsCoverage }}
+      # The whole of what config.tlsCoverage adds to the pod. See values.yaml for what
+      # it buys and for why coverage still depends on how each workload was built.
+      hostPID: true
+      {{- end }}
       dnsPolicy: {{ .Values.dnsPolicy }}
       containers:
         - name: {{ .Chart.Name }}
@@ -93,6 +112,9 @@ spec:
             {{- end }}
             {{- if .Values.config.containerRedMetrics }}
             - "-container-red-metrics"
+            {{- end }}
+            {{- if .Values.config.tlsCoverage }}
+            - "-tls-coverage"
             {{- end }}
             {{- if .Values.config.pprofBindAddress }}
             - "-pprof-bind-address={{ .Values.config.pprofBindAddress }}"

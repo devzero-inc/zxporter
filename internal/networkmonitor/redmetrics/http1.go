@@ -15,8 +15,8 @@ var headerTerminator = []byte("\r\n\r\n")
 
 // bodyLenUnknown is the body length of a message whose framing does not declare
 // one: a chunked body, or a response delimited by the connection closing. The
-// decoder cannot find the next message boundary past such a body, so the connection
-// becomes opaque once the message it belongs to has been accounted for.
+// decoder cannot find the next message boundary past such a body by counting, so it
+// waits for the other half of the connection to show it; see halfStream.untilPeer.
 const bodyLenUnknown int64 = -1
 
 // minStatusCode and maxStatusCode bound the status codes treated as HTTP. The
@@ -217,3 +217,83 @@ func informational(status int) bool { return status < 200 }
 // discarded; the table has no status dimension, and this is the only decision made
 // from it.
 func isServerError(status int) bool { return status/100 == 5 }
+
+// maxMethodLen is longer than any method in use, WebDAV's included.
+const maxMethodLen = 20
+
+// mayBecomeMessage reports whether b, which holds no complete header block, could
+// be the start of one. It is what separates a header block still arriving from
+// bytes that are not HTTP/1.1 at all: waiting on the second would hold them until
+// the buffer cap instead of saying at once that the connection cannot be read.
+func mayBecomeMessage(which role, b []byte) bool {
+	if _, whole := headerBlock(b); whole {
+		// Complete and still not parsed, so more bytes will not help.
+		return false
+	}
+	if which == roleResponse {
+		const version = "HTTP/1."
+		n := min(len(b), len(version))
+		return string(b[:n]) == version[:n]
+	}
+	for i, ch := range b {
+		if ch == ' ' {
+			return i > 0
+		}
+		if i >= maxMethodLen || (ch != '-' && (ch < 'A' || ch > 'Z')) {
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
+// parseStartLine reads a message from its first line alone, for a header block the
+// probe did not copy whole. Where the message ends is lost with the rest of the
+// block, so its body length is unknown. It consumes no bytes: the caller passes
+// over the whole half until the message is over.
+func parseStartLine(which role, b []byte) (messageStart, bool) {
+	end := bytes.Index(b, []byte("\r\n"))
+	if end < 0 {
+		return messageStart{}, false
+	}
+	// The line is a complete message once a terminator follows it, so the parsers
+	// above decide whether it is one.
+	line := append(append(make([]byte, 0, end+len(headerTerminator)), b[:end]...), headerTerminator...)
+
+	var msg messageStart
+	var ok bool
+	if which == roleResponse {
+		msg, ok = parseResponseStart(line, "")
+	} else {
+		msg, ok = parseRequestStart(line)
+	}
+	if which == roleResponse && informational(msg.status) {
+		// The response that answers the request follows on the same half, and there is
+		// nothing to say where.
+		return messageStart{}, false
+	}
+	msg.headerLen, msg.bodyLen = 0, bodyLenUnknown
+	return msg, ok
+}
+
+// lastChunk ends a chunked body that has no trailers.
+var lastChunk = []byte("0\r\n\r\n")
+
+// pipelinedBehind reports whether bytes that should belong to a request body of
+// unknown length hold the start of another request: at the front, or right after the
+// chunk that ends the body.
+func pipelinedBehind(b []byte) bool {
+	if startsRequest(b) {
+		return true
+	}
+	end := bytes.Index(b, lastChunk)
+	if end < 0 {
+		return false
+	}
+	rest := b[end+len(lastChunk):]
+	return len(rest) > 0 && (mayBecomeMessage(roleRequest, rest) || startsRequest(rest))
+}
+
+func startsRequest(b []byte) bool {
+	_, ok := parseRequestStart(b)
+	return ok
+}

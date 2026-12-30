@@ -34,8 +34,13 @@
 // so it yields the identical connection key through sr_fill_tuple with no new
 // helper, no new map and no change to this record's layout.
 //
-// Two maps exist and neither is per-connection state. sr_events is the ring
-// buffer the events travel on. sr_recv_inflight carries the destination buffer
+// The TLS programs at the end of the file read a connection's plaintext at its TLS
+// library, and have three maps of their own; see the comments there.
+//
+// The socket programs use five maps. sr_events is the ring buffer the events travel
+// on, and sr_lost counts the events that found no room in it. sr_ready holds all of
+// them back until every program is attached. sr_skip holds the connections
+// userspace has finished with. sr_recv_inflight carries the destination buffer
 // address from tcp_recvmsg entry to tcp_recvmsg return, because the address is
 // only known at entry and the bytes only exist at return; its entries live for
 // the duration of one syscall and are deleted on the way out.
@@ -81,6 +86,21 @@ static long (*bpf_get_func_ret)(void *ctx, __u64 *value) = (void *) 184;
 // stop holding state for it.
 #define SR_DIR_CLOSE 2
 
+// The TLS directions say the bytes were read where the application hands them to its
+// TLS library, not on the socket. The record layout is identical -- the same header,
+// the same payload cap, the same ring buffer -- because the plaintext of an encrypted
+// connection is exactly what the socket would have carried had it not been encrypted.
+//
+// There is no TLS close. A TLS event carries the identity of the socket under the
+// session, so the socket's own close ends both.
+//
+// These values are append-only. Userspace decodes a direction it does not recognise
+// by rejecting the record, and during a rolling upgrade the loaded program and the
+// decoder are routinely different revisions, so renumbering an existing value
+// mis-reads events that are already in flight.
+#define SR_DIR_TLS_SEND 3
+#define SR_DIR_TLS_RECV 4
+
 // SR_EVENTS_BYTES sizes the ring buffer. It is the only sizeable allocation this
 // program makes and is charged to the DaemonSet's memory limit.
 #define SR_EVENTS_BYTES (1 << 23) // 8 MiB
@@ -119,6 +139,18 @@ struct sr_event {
 	__u8 payload[SR_MAX_PAYLOAD];
 };
 
+// sr_event_small carries a message of at most SR_SMALL_PAYLOAD bytes. A ring buffer
+// reservation has to be a constant size, and most requests and responses are far
+// smaller than the copy cap, so without it a 100-byte request costs 2112 bytes and
+// the buffer holds under four thousand events: a fraction of a second of traffic on
+// a busy node, which is less than one CPU throttling period of the reader.
+#define SR_SMALL_PAYLOAD 256
+struct sr_event_small {
+	struct sr_event_hdr hdr;
+	__u8 payload[SR_SMALL_PAYLOAD];
+};
+_Static_assert(sizeof(struct sr_event_small) == 64 + SR_SMALL_PAYLOAD, "sr_event_small gained padding");
+
 // The record layout, pinned. These literals are the same ones the Go decoder
 // reads by, so drift on either side is a build failure rather than a field read
 // from the wrong place.
@@ -147,6 +179,67 @@ struct {
 	__uint(max_entries, SR_EVENTS_BYTES);
 } sr_events SEC(".maps");
 
+// sr_lost counts events dropped because the ring buffer was full, per CPU. A dropped
+// event is otherwise invisible: the request it carried looks like one that never
+// happened.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} sr_lost SEC(".maps");
+
+// sr_ready is set once every program is attached, and nothing is reported before.
+//
+// They attach one at a time, and between two of them a connection that is already open
+// is seen in one direction only. Seen sending first, it is taken for an outbound
+// connection and ignored for good. Seen receiving first, its request is paired with the
+// answer to the next one, and so is every request after it. The gap is long enough to
+// matter when the agent's CPU is limited.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} sr_ready SEC(".maps");
+
+statfunc bool sr_is_ready(void)
+{
+	__u32 key = 0;
+	__u32 *ready = bpf_map_lookup_elem(&sr_ready, &key);
+	return ready && *ready;
+}
+
+// SR_SKIP_ENTRIES is four times the aggregator's connection cap. Evicting a live
+// entry costs only efficiency: its events flow again and userspace skips it again.
+#define SR_SKIP_ENTRIES 65536
+
+// sr_tuple is what makes a socket address safe to use as a key: the kernel recycles
+// socket structures, so an entry applies only while the connection is the same one.
+// The loader writes it from Go, so its layout is part of the wire format too.
+struct sr_tuple {
+	__u8 saddr[16];
+	__u8 daddr[16];
+	__u16 lport;
+	__u16 dport;
+	__u16 family;
+	// tls is set on an sr_skip entry when what userspace gave up on was the plaintext.
+	__u8 tls;
+	__u8 _pad;
+};
+_Static_assert(sizeof(struct sr_tuple) == 40, "sr_tuple changed size");
+
+// sr_skip is the connections userspace will read nothing more from: outbound ones,
+// ones no container serves, and ones it could not decode. Those are most of the
+// bytes on a typical node -- database traffic, TLS, image pulls -- and sending them
+// up only to be thrown away is what fills the ring buffer.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SR_SKIP_ENTRIES);
+	__type(key, __u64);
+	__type(value, struct sr_tuple);
+} sr_skip SEC(".maps");
+
 // sr_inflight is one in-progress tcp_recvmsg, keyed by the calling task.
 struct sr_inflight {
 	__u64 sk;
@@ -160,6 +253,61 @@ struct {
 	__type(key, __u64);
 	__type(value, struct sr_inflight);
 } sr_recv_inflight SEC(".maps");
+
+// SR_TLS_SESSIONS bounds the TLS sessions tracked at once, at the aggregator's
+// connection cap. The loader shrinks both maps to one entry when TLS coverage is off.
+// Past the bound the least recently used session is evicted, and its connection goes
+// back to being read, and given up on, at the socket.
+#define SR_TLS_SESSIONS 16384
+
+// sr_tls_key identifies a session: the address of the library's session object, and
+// the process it is an address in. Without the process, the workers of a forking
+// server would share entries, since they inherit one heap layout.
+struct sr_tls_key {
+	__u64 ssl;
+	__u32 tgid;
+	__u32 _pad;
+};
+
+// sr_tls_session is the socket under a session, as it was when the two were bound.
+// Events are stamped from here, not from the live socket: a session can outlive its
+// descriptor, and by then the structure may belong to another connection.
+struct sr_tls_session {
+	__u64 sk;
+	struct sr_tuple tuple;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SR_TLS_SESSIONS);
+	__type(key, struct sr_tls_key);
+	__type(value, struct sr_tls_session);
+} sr_tls_sessions SEC(".maps");
+
+// sr_tls_socks finds the session from the socket, for the socket programs to stay
+// quiet about a connection being read above them. It proves nothing by itself: the
+// session it names has to exist and to name the same connection back.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SR_TLS_SESSIONS);
+	__type(key, __u64);
+	__type(value, struct sr_tls_key);
+} sr_tls_socks SEC(".maps");
+
+// sr_tls_call is one library call in progress, keyed by the calling task.
+struct sr_tls_call {
+	__u64 ssl;
+	__u64 buf;
+	__u64 len_ptr; // where the _ex calls write their byte count; 0 for the others
+	__u64 at;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SR_INFLIGHT_ENTRIES);
+	__type(key, __u64);
+	__type(value, struct sr_tls_call);
+} sr_tls_calls SEC(".maps");
 
 // CO-RE flavors for the iterator that carries a socket call's buffer. The member
 // holding the buffer has moved three times: iov through 6.3, __iov from 6.4, and
@@ -262,36 +410,102 @@ statfunc int sr_fill_tuple(struct sock *sk, struct sr_event_hdr *hdr)
 	return 0;
 }
 
-// sr_copy_payload copies at most SR_MAX_PAYLOAD bytes and records how many landed.
+// sr_copy_payload copies at most cap bytes and records how many landed. cap is a
+// power of two known at compile time, which is what lets the verifier bound the copy.
 // A failed read leaves copy_len at zero: the event is still emitted, because the
 // true length is worth reporting on its own.
-statfunc void sr_copy_payload(struct sr_event *ev, __u64 buf, __u64 avail)
+statfunc void sr_copy_payload(struct sr_event_hdr *hdr, __u8 *payload, const __u32 cap, __u64 buf, __u64 avail)
 {
-	ev->hdr.copy_len = 0;
 	if (!buf || avail == 0)
 		return;
 
-	__u64 want = avail;
-	if (want > SR_MAX_PAYLOAD)
-		want = SR_MAX_PAYLOAD;
-
 	long err;
-	if (want == SR_MAX_PAYLOAD)
-		err = bpf_probe_read_user(ev->payload, SR_MAX_PAYLOAD, (const void *)buf);
-	else
-		err = bpf_probe_read_user(ev->payload, (__u32)want & (SR_MAX_PAYLOAD - 1), (const void *)buf);
+	if (avail >= cap) {
+		avail = cap;
+		err = bpf_probe_read_user(payload, cap, (const void *)buf);
+	} else {
+		err = bpf_probe_read_user(payload, (__u32)avail & (cap - 1), (const void *)buf);
+	}
 
 	if (err == 0)
-		ev->hdr.copy_len = (__u32)want;
+		hdr->copy_len = (__u32)avail;
+}
+
+statfunc void sr_count_lost(void)
+{
+	__u32 key = 0;
+	__u64 *lost = bpf_map_lookup_elem(&sr_lost, &key);
+	if (lost)
+		*lost += 1;
+}
+
+// sr_is_conn reports whether a socket is still the connection a tuple describes.
+statfunc bool sr_is_conn(struct sock *sk, struct sr_tuple *want)
+{
+	if (want->lport != BPF_CORE_READ(sk, __sk_common.skc_num) ||
+	    want->dport != bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport)))
+		return false;
+
+	if (BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET)
+		return *(__be32 *)want->daddr == BPF_CORE_READ(sk, __sk_common.skc_daddr) &&
+		       *(__be32 *)want->saddr == BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
+
+	struct in6_addr addr;
+	BPF_CORE_READ_INTO(&addr, sk, __sk_common.skc_v6_daddr);
+	if (__builtin_memcmp(&addr, want->daddr, sizeof(addr)) != 0)
+		return false;
+	BPF_CORE_READ_INTO(&addr, sk, __sk_common.skc_v6_rcv_saddr);
+	return __builtin_memcmp(&addr, want->saddr, sizeof(addr)) == 0;
+}
+
+// sr_skipped reports whether userspace has finished with this connection.
+statfunc bool sr_skipped(struct sock *sk)
+{
+	__u64 key = (__u64)sk;
+	struct sr_tuple *want = bpf_map_lookup_elem(&sr_skip, &key);
+
+	return want && sr_is_conn(sk, want);
+}
+
+// sr_tls_covered reports whether this connection's plaintext is being read at its TLS
+// library, which makes the ciphertext on the socket a second copy of it.
+//
+// Only for the process that bound the session. One forked afterwards has the same
+// session and socket, but its library calls are looked up under its own id and find
+// nothing, so its ciphertext is all there is to say the connection exists.
+statfunc bool sr_tls_covered(struct sock *sk)
+{
+	__u64 sk_key = (__u64)sk;
+	struct sr_tls_key *found = bpf_map_lookup_elem(&sr_tls_socks, &sk_key);
+	if (!found)
+		return false;
+
+	struct sr_tls_key key = *found;
+	if (key.tgid != bpf_get_current_pid_tgid() >> 32)
+		return false;
+	struct sr_tls_session *session = bpf_map_lookup_elem(&sr_tls_sessions, &key);
+
+	return session && session->sk == sk_key && sr_is_conn(sk, &session->tuple);
 }
 
 // sr_fill_header writes every header field, and is the only thing that does. Both
 // emit paths below go through it, so the header a close event carries cannot drift
 // from the one a data event carries.
-statfunc int sr_fill_header(struct sr_event_hdr *hdr, struct sock *sk, __u8 direction, __u64 true_len)
+//
+// session is the TLS session the bytes were read from, or NULL for bytes read at the
+// socket. at is when they crossed.
+statfunc int sr_fill_header(struct sr_event_hdr *hdr, struct sock *sk, const struct sr_tls_session *session,
+			    __u8 direction, __u64 at, __u64 true_len)
 {
-	if (sr_fill_tuple(sk, hdr) != 0)
+	if (session) {
+		__builtin_memcpy(hdr->saddr, session->tuple.saddr, sizeof(hdr->saddr));
+		__builtin_memcpy(hdr->daddr, session->tuple.daddr, sizeof(hdr->daddr));
+		hdr->family = session->tuple.family;
+		hdr->lport = session->tuple.lport;
+		hdr->dport = session->tuple.dport;
+	} else if (sr_fill_tuple(sk, hdr) != 0) {
 		return -1;
+	}
 
 	// The kernel socket address identifies the socket, and is unique only among
 	// sockets alive at the same instant -- the kernel recycles the structure. It
@@ -301,7 +515,7 @@ statfunc int sr_fill_header(struct sr_event_hdr *hdr, struct sock *sk, __u8 dire
 	// observations as the same connection; the TTL sweep bounds memory and does
 	// nothing about reuse.
 	hdr->socket_cookie = (__u64)sk;
-	hdr->timestamp_ns = bpf_ktime_get_ns();
+	hdr->timestamp_ns = at;
 	hdr->direction = direction;
 	hdr->_pad = 0;
 	hdr->true_len = true_len > 0xffffffffULL ? 0xffffffffU : (__u32)true_len;
@@ -309,25 +523,67 @@ statfunc int sr_fill_header(struct sr_event_hdr *hdr, struct sock *sk, __u8 dire
 	return 0;
 }
 
-// sr_emit builds and submits one event carrying a payload.
-statfunc void sr_emit(struct sock *sk, __u8 direction, __u64 true_len, __u64 buf, __u64 buf_len)
+// sr_submit builds and submits one event carrying the first avail bytes at buf.
+statfunc void sr_submit(struct sock *sk, const struct sr_tls_session *session, __u8 direction, __u64 at,
+			__u64 true_len, __u64 buf, __u64 avail)
 {
-	struct sr_event *ev = bpf_ringbuf_reserve(&sr_events, sizeof(*ev), 0);
-	if (!ev)
+	if (avail <= SR_SMALL_PAYLOAD) {
+		struct sr_event_small *small = bpf_ringbuf_reserve(&sr_events, sizeof(*small), 0);
+		if (!small) {
+			sr_count_lost();
+			return;
+		}
+		if (sr_fill_header(&small->hdr, sk, session, direction, at, true_len) != 0) {
+			bpf_ringbuf_discard(small, 0);
+			return;
+		}
+		sr_copy_payload(&small->hdr, small->payload, SR_SMALL_PAYLOAD, buf, avail);
+		bpf_ringbuf_submit(small, 0);
 		return;
+	}
 
-	if (sr_fill_header(&ev->hdr, sk, direction, true_len) != 0) {
+	struct sr_event *ev = bpf_ringbuf_reserve(&sr_events, sizeof(*ev), 0);
+	if (!ev) {
+		sr_count_lost();
+		return;
+	}
+	if (sr_fill_header(&ev->hdr, sk, session, direction, at, true_len) != 0) {
 		bpf_ringbuf_discard(ev, 0);
 		return;
 	}
+	sr_copy_payload(&ev->hdr, ev->payload, SR_MAX_PAYLOAD, buf, avail);
+	bpf_ringbuf_submit(ev, 0);
+}
+
+// sr_emit reports bytes read at the socket.
+statfunc void sr_emit(struct sock *sk, __u8 direction, __u64 true_len, __u64 buf, __u64 buf_len)
+{
+	if (!sr_is_ready() || sr_skipped(sk) || sr_tls_covered(sk))
+		return;
 
 	// Never read past the segment the buffer address belongs to.
 	__u64 avail = true_len;
 	if (buf_len > 0 && buf_len < avail)
 		avail = buf_len;
-	sr_copy_payload(ev, buf, avail);
 
-	bpf_ringbuf_submit(ev, 0);
+	sr_submit(sk, NULL, direction, bpf_ktime_get_ns(), true_len, buf, avail);
+}
+
+// sr_tls_unbind forgets the session on a socket that is going away. The library can
+// still hand out plaintext it had buffered, and reporting that would bring back a
+// connection whose close has been and gone.
+statfunc void sr_tls_unbind(__u64 sk)
+{
+	struct sr_tls_key *found = bpf_map_lookup_elem(&sr_tls_socks, &sk);
+	if (!found)
+		return;
+
+	struct sr_tls_key key = *found;
+	struct sr_tls_session *session = bpf_map_lookup_elem(&sr_tls_sessions, &key);
+	// The session may have been given another socket since.
+	if (session && session->sk == sk)
+		bpf_map_delete_elem(&sr_tls_sessions, &key);
+	bpf_map_delete_elem(&sr_tls_socks, &sk);
 }
 
 // sr_emit_close submits a header with no payload behind it.
@@ -345,11 +601,20 @@ statfunc void sr_emit(struct sock *sk, __u8 direction, __u64 true_len, __u64 buf
 // reading past its end. TestDecodeEvent_CloseRecordIsHeaderOnly pins that.
 statfunc void sr_emit_close(struct sock *sk)
 {
-	struct sr_event_hdr *hdr = bpf_ringbuf_reserve(&sr_events, sizeof(*hdr), 0);
-	if (!hdr)
+	if (!sr_is_ready())
 		return;
 
-	if (sr_fill_header(hdr, sk, SR_DIR_CLOSE, 0) != 0) {
+	__u64 key = (__u64)sk;
+	bpf_map_delete_elem(&sr_skip, &key);
+	sr_tls_unbind(key);
+
+	struct sr_event_hdr *hdr = bpf_ringbuf_reserve(&sr_events, sizeof(*hdr), 0);
+	if (!hdr) {
+		sr_count_lost();
+		return;
+	}
+
+	if (sr_fill_header(hdr, sk, NULL, SR_DIR_CLOSE, bpf_ktime_get_ns(), 0) != 0) {
 		bpf_ringbuf_discard(hdr, 0);
 		return;
 	}
@@ -392,9 +657,20 @@ int BPF_KPROBE(sr_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
 // A BPF trampoline has no pool. fentry and fexit run on a trampoline the kernel
 // patches into the function, so calls in flight are bounded by the number of threads
 // rather than by a preallocated array, and there is nothing to exhaust.
-statfunc void sr_recv_begin(struct sock *sk, struct msghdr *msg)
+//
+// arg4 and arg5 are tcp_recvmsg's fourth and fifth arguments, one of which is the
+// flags. A peek leaves the bytes in the socket for the next read to return again, so
+// reporting it would put them in the stream twice. The flags moved in 5.19:
+//
+//	before: (sk, msg, len, nonblock, flags, addr_len)
+//	since:  (sk, msg, len, flags, addr_len)
+//
+// Testing both needs no version check, because the other one can't have the bit:
+// nonblock is 0 or MSG_DONTWAIT, and addr_len is an int pointer, aligned to 4.
+#define SR_MSG_PEEK 2
+statfunc void sr_recv_begin(struct sock *sk, struct msghdr *msg, __u64 arg4, __u64 arg5)
 {
-	if (!sk || !msg)
+	if (!sk || !msg || ((arg4 | arg5) & SR_MSG_PEEK))
 		return;
 
 	struct sr_inflight inflight = {};
@@ -425,14 +701,13 @@ statfunc void sr_recv_end(long ret)
 	sr_emit((struct sock *)saved.sk, SR_DIR_RECV, (__u64)ret, saved.buf, saved.buf_len);
 }
 
-// Only the first two arguments are named. tcp_recvmsg has gained and lost trailing
-// parameters across kernel versions and BPF_PROG reads them positionally, so naming
-// more would be naming a different argument depending on the node; sk and msg are at
-// indices 0 and 1 under every variant.
+// tcp_recvmsg has gained and lost trailing parameters across kernel versions, and
+// BPF_PROG reads them positionally. sk and msg are at indices 0 and 1 under every
+// variant; the fourth and fifth differ, and sr_recv_begin says how it reads them.
 SEC("fentry/tcp_recvmsg")
-int BPF_PROG(sr_tcp_recvmsg_fentry, struct sock *sk, struct msghdr *msg)
+int BPF_PROG(sr_tcp_recvmsg_fentry, struct sock *sk, struct msghdr *msg, size_t len, __u64 arg4, __u64 arg5)
 {
-	sr_recv_begin(sk, msg);
+	sr_recv_begin(sk, msg, arg4, arg5);
 	return 0;
 }
 
@@ -458,9 +733,9 @@ int BPF_PROG(sr_tcp_recvmsg_fexit)
 // only large enough to cover the same number of concurrent receives the in-flight
 // map itself can hold.
 SEC("kprobe/tcp_recvmsg")
-int BPF_KPROBE(sr_tcp_recvmsg_entry, struct sock *sk, struct msghdr *msg)
+int BPF_KPROBE(sr_tcp_recvmsg_entry, struct sock *sk, struct msghdr *msg, size_t len, __u64 arg4, __u64 arg5)
 {
-	sr_recv_begin(sk, msg);
+	sr_recv_begin(sk, msg, arg4, arg5);
 	return 0;
 }
 
@@ -525,5 +800,181 @@ int BPF_KPROBE(sr_tcp_done, struct sock *sk)
 		return 0;
 
 	sr_emit_close(sk);
+	return 0;
+}
+
+// The TLS programs. They attach to the read and write calls of a TLS library, where
+// the bytes are still, or already, plaintext, and only when TLS coverage is on.
+//
+//	uprobe     SSL_set_fd                      binds a session to its socket
+//	uprobe     SSL_read, SSL_write             remembers the buffer
+//	uprobe     SSL_read_ex, SSL_write_ex       the same, with the count by pointer
+//	uretprobe  SSL_read, SSL_read_ex           plaintext that arrived
+//	uretprobe  SSL_write, SSL_write_ex         plaintext that was sent
+//	uprobe     SSL_free                        the session is gone
+//
+// Every argument used is a register. Nothing inside a session object is read, so the
+// programs are the same for OpenSSL 1.1, OpenSSL 3 and BoringSSL.
+//
+// Events carry the socket's identity, not the session's, so the connection is one
+// entry in userspace however it is read, and its close is the socket's.
+
+// The vendored struct fdtable has no max_fds, which is what bounds the index.
+struct fdtable___red {
+	unsigned int max_fds;
+	struct file **fd;
+};
+
+#define SR_S_IFMT 00170000
+#define SR_S_IFSOCK 0140000
+#define SR_SOCK_STREAM 1
+
+// sr_sock_of_fd finds the TCP socket behind a descriptor of the current process.
+statfunc struct sock *sr_sock_of_fd(int fd)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct fdtable___red *fdt = (struct fdtable___red *)BPF_CORE_READ(task, files, fdt);
+	if (!fdt || fd < 0 || (__u32)fd >= BPF_CORE_READ(fdt, max_fds))
+		return NULL;
+
+	struct file **fds = BPF_CORE_READ(fdt, fd);
+	struct file *file = NULL;
+	if (bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]) != 0 || !file)
+		return NULL;
+	if ((BPF_CORE_READ(file, f_inode, i_mode) & SR_S_IFMT) != SR_S_IFSOCK)
+		return NULL;
+
+	struct socket *sock = BPF_CORE_READ(file, private_data);
+	if (!sock || BPF_CORE_READ(sock, type) != SR_SOCK_STREAM)
+		return NULL;
+	return BPF_CORE_READ(sock, sk);
+}
+
+statfunc struct sr_tls_key sr_tls_key_of(__u64 ssl)
+{
+	struct sr_tls_key key = {};
+	key.ssl = ssl;
+	key.tgid = bpf_get_current_pid_tgid() >> 32;
+	return key;
+}
+
+SEC("uprobe/SSL_set_fd")
+int BPF_KPROBE(sr_tls_set_fd, void *ssl, int fd)
+{
+	// Whatever the session was bound to, it is not any more, even if what it is bound
+	// to now can't be named below.
+	struct sr_tls_key key = sr_tls_key_of((__u64)ssl);
+	bpf_map_delete_elem(&sr_tls_sessions, &key);
+
+	struct sock *sk = sr_sock_of_fd(fd);
+	if (!sk)
+		return 0;
+
+	struct sr_event_hdr hdr = {};
+	if (sr_fill_tuple(sk, &hdr) != 0)
+		return 0;
+	// A client may bind the descriptor before connecting it. There is no connection
+	// to name yet, so it stays with the socket programs.
+	if (hdr.lport == 0 || hdr.dport == 0)
+		return 0;
+
+	struct sr_tls_session session = {};
+	session.sk = (__u64)sk;
+	__builtin_memcpy(session.tuple.saddr, hdr.saddr, sizeof(hdr.saddr));
+	__builtin_memcpy(session.tuple.daddr, hdr.daddr, sizeof(hdr.daddr));
+	session.tuple.lport = hdr.lport;
+	session.tuple.dport = hdr.dport;
+	session.tuple.family = hdr.family;
+
+	// The session first: the socket entry is ignored until it names one that exists.
+	bpf_map_update_elem(&sr_tls_sessions, &key, &session, BPF_ANY);
+	bpf_map_update_elem(&sr_tls_socks, &session.sk, &key, BPF_ANY);
+	return 0;
+}
+
+SEC("uprobe/SSL_free")
+int BPF_KPROBE(sr_tls_free, void *ssl)
+{
+	struct sr_tls_key key = sr_tls_key_of((__u64)ssl);
+	bpf_map_delete_elem(&sr_tls_sessions, &key);
+	return 0;
+}
+
+statfunc void sr_tls_begin(void *ssl, void *buf, void *len_ptr)
+{
+	struct sr_tls_call call = {};
+	call.ssl = (__u64)ssl;
+	call.buf = (__u64)buf;
+	call.len_ptr = (__u64)len_ptr;
+	call.at = bpf_ktime_get_ns();
+
+	__u64 id = bpf_get_current_pid_tgid();
+	bpf_map_update_elem(&sr_tls_calls, &id, &call, BPF_ANY);
+}
+
+SEC("uprobe/SSL_rw")
+int BPF_KPROBE(sr_tls_rw, void *ssl, void *buf)
+{
+	sr_tls_begin(ssl, buf, NULL);
+	return 0;
+}
+
+SEC("uprobe/SSL_rw_ex")
+int BPF_KPROBE(sr_tls_rw_ex, void *ssl, void *buf, size_t num, void *len_ptr)
+{
+	sr_tls_begin(ssl, buf, len_ptr);
+	return 0;
+}
+
+// sr_tls_end reports a finished library call. A call that failed, or that has to be
+// retried, moved no plaintext and reports nothing.
+//
+// A read is stamped when it returned and a write when it began, which is when the
+// socket programs stamp them, so a latency means the same thing with TLS as without.
+statfunc void sr_tls_end(int ret, __u8 direction)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct sr_tls_call *found = bpf_map_lookup_elem(&sr_tls_calls, &id);
+	if (!found)
+		return;
+
+	struct sr_tls_call call = *found;
+	bpf_map_delete_elem(&sr_tls_calls, &id);
+	if (ret <= 0)
+		return;
+
+	__u64 len = (__u32)ret;
+	if (call.len_ptr && bpf_probe_read_user(&len, sizeof(len), (const void *)call.len_ptr) != 0)
+		return;
+	if (len == 0)
+		return;
+
+	struct sr_tls_key key = sr_tls_key_of(call.ssl);
+	struct sr_tls_session *bound = bpf_map_lookup_elem(&sr_tls_sessions, &key);
+	if (!bound)
+		return;
+	struct sr_tls_session session = *bound;
+
+	// An entry written for the ciphertext says nothing about the plaintext.
+	struct sr_tuple *skip = bpf_map_lookup_elem(&sr_skip, &session.sk);
+	if (skip && skip->tls && skip->lport == session.tuple.lport && skip->dport == session.tuple.dport &&
+	    __builtin_memcmp(skip->daddr, session.tuple.daddr, sizeof(skip->daddr)) == 0)
+		return;
+
+	__u64 at = direction == SR_DIR_TLS_SEND ? call.at : bpf_ktime_get_ns();
+	sr_submit((struct sock *)session.sk, &session, direction, at, len, call.buf, len);
+}
+
+SEC("uretprobe/SSL_read")
+int BPF_KRETPROBE(sr_tls_read_exit, int ret)
+{
+	sr_tls_end(ret, SR_DIR_TLS_RECV);
+	return 0;
+}
+
+SEC("uretprobe/SSL_write")
+int BPF_KRETPROBE(sr_tls_write_exit, int ret)
+{
+	sr_tls_end(ret, SR_DIR_TLS_SEND);
 	return 0;
 }

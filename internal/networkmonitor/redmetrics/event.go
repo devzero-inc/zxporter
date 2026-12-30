@@ -15,13 +15,20 @@ import (
 // but a header block has to be read, and 2KB is the budget for reading one.
 const PayloadCap = 2048
 
-// SyscallPath says which socket call the event came from. Direction falls out of
-// the two that carry bytes: the first bytes seen on a connection arriving on the
-// receive path mean this node is answering a request, and on the send path mean it
-// is making one.
+// SyscallPath says which call the event came from. Direction falls out of the ones
+// that carry bytes: the first bytes seen on a connection arriving on a receive path
+// mean this node is answering a request, and on a send path mean it is making one.
+//
+// The TLS paths are a second place the same connection's bytes can be read. They
+// exist because bytes on the socket of an encrypted connection are ciphertext and
+// say nothing about the requests inside it, while the same bytes at the boundary
+// between the application and its TLS library are the plaintext the socket path
+// would have seen had the connection not been encrypted. Which path an observation
+// arrived on is therefore a statement about where it was read, not about what it
+// contains: everything downstream treats the two the same.
 type SyscallPath uint8
 
-// The socket calls the probe attaches to.
+// The calls the probes attach to.
 const (
 	// SyscallSend is tcp_sendmsg: bytes leaving this node.
 	SyscallSend SyscallPath = iota
@@ -34,10 +41,21 @@ const (
 	//
 	// A connection reset by the kernel produces one from each probe, and the second
 	// finds nothing left to release. That is expected; see c/socketprobe.c.
+	//
+	// It ends a TLS-covered connection as well. Its events carry the identity of the
+	// socket under the session, so there is no separate close for the session.
 	SyscallClose
+	// SyscallTLSRecv is plaintext the TLS library handed up to the application, on a
+	// connection whose socket carries ciphertext. It is a receive.
+	SyscallTLSRecv
+	// SyscallTLSSend is plaintext the application handed down to its TLS library,
+	// before it was encrypted. It is a send.
+	SyscallTLSSend
 )
 
-// String renders the syscall path for logs.
+// String renders the syscall path for logs. The TLS paths are named distinctly
+// because where a byte was read is the question an operator reading these logs is
+// usually trying to answer.
 func (p SyscallPath) String() string {
 	switch p {
 	case SyscallSend:
@@ -46,9 +64,26 @@ func (p SyscallPath) String() string {
 		return "recv"
 	case SyscallClose:
 		return "close"
+	case SyscallTLSRecv:
+		return "tls-recv"
+	case SyscallTLSSend:
+		return "tls-send"
 	default:
 		return "unknown"
 	}
+}
+
+// isRecv reports whether the observation is bytes arriving at this node, on either
+// path. It exists so the direction question is asked in one place: a new path added
+// without updating every `== SyscallRecv` in the package would silently classify its
+// connections outbound, and the aggregator never revisits that verdict.
+func (p SyscallPath) isRecv() bool {
+	return p == SyscallRecv || p == SyscallTLSRecv
+}
+
+// isTLS reports whether the bytes were read at a TLS library.
+func (p SyscallPath) isTLS() bool {
+	return p == SyscallTLSRecv || p == SyscallTLSSend
 }
 
 // SocketEvent is one observation of bytes crossing a TCP socket, read off the

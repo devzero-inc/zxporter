@@ -50,13 +50,42 @@ const (
 	afInet6 = 10
 )
 
-// Direction values written by the probe, matching SR_DIR_SEND, SR_DIR_RECV and
-// SR_DIR_CLOSE.
+// Direction values written by the probe, matching SR_DIR_SEND, SR_DIR_RECV,
+// SR_DIR_CLOSE, SR_DIR_TLS_SEND and SR_DIR_TLS_RECV.
+//
+// The values are append-only. A program built from an older revision of the C file
+// is loaded by this decoder on every rolling upgrade, so renumbering an existing
+// direction would mis-read the events it is already emitting.
 const (
-	dirSend  = 0
-	dirRecv  = 1
-	dirClose = 2
+	dirSend    = 0
+	dirRecv    = 1
+	dirClose   = 2
+	dirTLSSend = 3
+	dirTLSRecv = 4
 )
+
+// Stats counts the probe's events since it attached.
+type Stats struct {
+	// Read is the events taken off the ring buffer.
+	Read uint64
+	// Lost is the events the kernel dropped because the buffer was full. The
+	// requests they carried are missing from the metrics.
+	Lost uint64
+}
+
+// skipTuple is the sr_skip value for the connection a record describes, laid out as
+// struct sr_tuple: both addresses, both ports, the family, and whether it is the
+// connection's plaintext that is finished with rather than what is on its socket.
+// The kernel does not read the family of a skip entry.
+func skipTuple(raw []byte) [40]byte {
+	var t [40]byte
+	copy(t[:32], raw[offSrcAddr:offFamily])
+	copy(t[32:36], raw[offLocalPort:offDirection])
+	if raw[offDirection] == dirTLSSend || raw[offDirection] == dirTLSRecv {
+		t[38] = 1
+	}
+	return t
+}
 
 // clockOffset converts the kernel monotonic clock the probe stamps events with
 // into wall clock. It is captured once, when the probe starts.
@@ -107,6 +136,10 @@ func decodeEvent(raw []byte, off clockOffset) (redmetrics.SocketEvent, bool) {
 		path = redmetrics.SyscallRecv
 	case dirClose:
 		path = redmetrics.SyscallClose
+	case dirTLSSend:
+		path = redmetrics.SyscallTLSSend
+	case dirTLSRecv:
+		path = redmetrics.SyscallTLSRecv
 	default:
 		return redmetrics.SocketEvent{}, false
 	}

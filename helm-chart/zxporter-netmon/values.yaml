@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.20"
+  tag: "v0.3.21"
 # -- Pull secrets for the netmon pods, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -81,6 +81,9 @@ resources:
 # 384Mi/300m is headroom over the measured idle footprint plus the ~9MiB of BPF
 # maps (which sit outside GOMEMLIMIT), not a measured working set under load.
 # Tighten it once there is load data from a node running the feature.
+#
+# config.tlsCoverage fits in the same envelope: with it on, a node serving 1,500 new
+# HTTPS connections a second stayed under 60MiB for the container, with no events lost.
 #
 # The memory request moves too, unlike in earlier revisions of this chart. A
 # request of 64Mi against a ~98MiB steady-state working set makes netmon the
@@ -133,6 +136,30 @@ config:
   # it measures. Nothing about the chart's default behaviour changes while it is
   # false -- the agent does not attach the probe and sends no such metrics.
   containerRedMetrics: false
+  # The socket carries ciphertext, so the agent reads the plaintext where a workload
+  # hands it to its TLS library, with uprobes on that library. Workloads are not changed
+  # or restarted, and no keys are read. The agent looks for new libraries once a minute;
+  # connections already open when it attaches stay unmeasured until they close.
+  #
+  # Covered: programs that use OpenSSL or BoringSSL and tie each session to a socket with
+  # SSL_set_fd, such as nginx, and Python's ssl module on blocking sockets. Not covered:
+  # Go (crypto/tls), Java, Rust (rustls), stripped static builds, and programs that move
+  # the encrypted bytes themselves, such as Envoy, Node.js and Python's asyncio. Those
+  # still show as opaque connections. The agent logs the libraries it found, and why it
+  # skipped any.
+  #
+  # hostPID lets the pod see every process on the node, command lines included. No mount
+  # or capability is added.
+  #
+  # Each measured request costs the workload CPU: about 8 microseconds on a 6.8 arm64
+  # kernel, which took a saturated nginx from 239k to 192k requests a second.
+  #
+  # Live migration: the checkpoint tool refuses a process with uprobes in it unless the
+  # DevZero operator is 0.12.5 or later. Upgrade that first if you use live migration.
+  #
+  # -- Measure the requests inside HTTPS connections, not just count the connections.
+  # Needs `config.containerRedMetrics`, and sets `hostPID`. What it covers is in values.yaml.
+  tlsCoverage: false
   # pprof, for diagnosing CPU or memory behaviour on a node that is misbehaving.
   #
   # Empty disables it and that is the default. Keep the address on loopback: this
