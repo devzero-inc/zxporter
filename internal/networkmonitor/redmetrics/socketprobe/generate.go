@@ -29,6 +29,10 @@ package socketprobe
 // socketprobe_*_bpfel.go naming a program the object does not contain fails at load
 // time on the node, not at compile time here.
 //
+// Then run hack/bpf-kernel-test.sh, which loads every program on several kernels. Each
+// kernel's verifier decides for itself what it accepts, and a program that loads on 6.12
+// can be refused on 6.1.
+//
 // The C file asserts its own record offsets, so a layout change fails that
 // compile rather than shifting what the Go decoder reads.
 //

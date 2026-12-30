@@ -41,16 +41,16 @@ const (
 // stops reporting receives for every container on the node -- silently, since the
 // kernel counts the misses in nmissed and nothing reads it.
 //
-// The number is the in-flight map's capacity. Past that many concurrent receives
-// the map starts evicting entries and a larger pool would buy nothing, and below it
-// the pool would be the binding constraint. Each instance is a small fixed struct,
-// so the reservation is on the order of half a megabyte.
+// The number is the most the kernel accepts (KRETPROBE_MAXACTIVE_MAX): asking for more
+// fails the attach with EINVAL. Each instance is a small fixed struct, so the
+// reservation is a few hundred kilobytes.
 //
 // This only bounds the damage. The trampoline variant has no pool at all, which is
 // why it is preferred and this is the fallback.
-//
-// Keep it equal to SR_INFLIGHT_ENTRIES in c/socketprobe.c.
-const retprobeMaxActive = 8192
+const retprobeMaxActive = 4096
+
+// tracefsPath is where the kernel expects tracefs to be mounted.
+const tracefsPath = "/sys/kernel/tracing"
 
 // recvObjects is a loaded object file, viewed through whichever of the two
 // receive-side implementations the kernel accepted. Everything outside the receive
@@ -159,6 +159,10 @@ func (o *kprobeObjects) attachRecv() ([]link.Link, error) {
 	// path rather than the perf one. That is a fair trade here: the perf path
 	// offers no way to size the pool at all, and the default size is the bug this
 	// whole variant exists to bound.
+	if err := ensureTracefs(); err != nil {
+		_ = entry.Close()
+		return nil, err
+	}
 	exit, err := link.Kretprobe(fnTCPRecvmsg, o.RecvExit, &link.KprobeOptions{
 		RetprobeMaxActive: retprobeMaxActive, //nolint:staticcheck // the newer API cannot size the pool
 	})
@@ -168,6 +172,23 @@ func (o *kprobeObjects) attachRecv() ([]link.Link, error) {
 	}
 
 	return []link.Link{entry, exit}, nil
+}
+
+// ensureTracefs mounts tracefs if it is missing. A container gets its own /sys without
+// it, even when the node has it mounted. The mount is made in this container's mount
+// namespace, so the node does not see it, and it goes away with the container.
+func ensureTracefs() error {
+	for _, path := range []string{tracefsPath, "/sys/kernel/debug/tracing"} {
+		var fs unix.Statfs_t
+		if err := unix.Statfs(path, &fs); err == nil && fs.Type == unix.TRACEFS_MAGIC {
+			return nil
+		}
+	}
+	if err := unix.Mount("tracefs", tracefsPath, "tracefs", 0, ""); err != nil {
+		return fmt.Errorf("mounting tracefs on %s, which this kernel needs for request metrics: %w",
+			tracefsPath, err)
+	}
+	return nil
 }
 
 // loadObjects loads the object file, preferring the trampoline variant.
@@ -191,13 +212,22 @@ func loadObjects(log logr.Logger, tls bool) (recvObjects, error) {
 	tracing := &tracingObjects{}
 	tracingErr := spec.LoadAndAssign(tracing, nil)
 	if tracingErr == nil {
-		return tracing, nil
+		// arm64 loads these from 6.0 but cannot attach them before 6.4, so loading is
+		// not enough to choose them.
+		var links []link.Link
+		if links, tracingErr = tracing.attachRecv(); tracingErr == nil {
+			for _, l := range links {
+				_ = l.Close()
+			}
+			return tracing, nil
+		}
+		_ = tracing.Close()
 	}
 
-	// Old kernels reject these programs, and that is the entire reason the fallback
-	// exists -- so this is expected rather than a warning. Any other cause fails the
-	// second load too, and is reported from there.
-	log.V(1).Info("Kernel would not load the trampoline programs; falling back to kretprobe",
+	// Old kernels refuse these programs, and that is the entire reason the fallback
+	// exists -- so this is expected rather than a warning. It is still logged by default:
+	// a newer kernel ending up here means the programs need a fix.
+	log.Info("Kernel would not run the trampoline programs; falling back to kretprobe",
 		"reason", tracingErr.Error())
 
 	kprobe := &kprobeObjects{}

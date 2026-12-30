@@ -407,8 +407,10 @@ func (a *Aggregator) trackLocked(ev SocketEvent) *connection {
 
 	// A send on a port nothing has been received on. That is what an outbound
 	// connection looks like, and it is by far the common case -- so this returns
-	// before the pod lookup rather than after it.
-	if !a.isListeningLocked(ev) {
+	// before the pod lookup rather than after it. The exception is a server that speaks
+	// first, which would otherwise never teach us its port.
+	serverFirst := startsWithServerSettings(ev.Payload)
+	if !serverFirst && !a.isListeningLocked(ev) {
 		conn.state = stateIgnored
 		return conn
 	}
@@ -421,6 +423,14 @@ func (a *Aggregator) trackLocked(ev SocketEvent) *connection {
 
 	conn.container = container
 	conn.state = stateJoined
+	if serverFirst {
+		a.learnListeningLocked(ev)
+		// Read from here on, because the settings say how the client may encode its
+		// requests.
+		conn.state = stateHTTP2
+		conn.h2 = newHTTP2Conn()
+		conn.h2.prefaceDue = true
+	}
 	return conn
 }
 

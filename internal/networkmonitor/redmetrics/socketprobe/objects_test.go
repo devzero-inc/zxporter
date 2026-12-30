@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	bpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 )
 
 // The loader looks each program up in the object file by name and attaches it to a
@@ -63,5 +64,38 @@ func TestObjectContainsEveryProgramTheLoaderAttaches(t *testing.T) {
 		if _, expected := want[name]; !expected {
 			t.Errorf("object contains program %s, which the loader never attaches", name)
 		}
+	}
+}
+
+// The kernel refuses to load a tracing program that reads an argument its function does
+// not have, and some kernels have dropped tcp_recvmsg's fifth. Only sk and msg, the first
+// two 8-byte slots of the context, exist everywhere.
+func TestRecvFentryReadsOnlyTheArgumentsEveryKernelHas(t *testing.T) {
+	spec, err := loadSocketprobe()
+	if err != nil {
+		t.Fatalf("loading the embedded object: %v", err)
+	}
+
+	// The context arrives in R1 and is read from there or from the register it was saved in.
+	ctx := map[asm.Register]bool{asm.R1: true}
+	reads := 0
+	for _, ins := range spec.Programs["sr_tcp_recvmsg_fentry"].Instructions {
+		if ins.OpCode.JumpOp() == asm.Call {
+			break
+		}
+		if ins.OpCode.Class().IsLoad() && ctx[ins.Src] {
+			reads++
+			if ins.Offset >= 16 {
+				t.Errorf("fentry reads argument %d straight from the context: %v", ins.Offset/8+1, ins)
+			}
+		}
+		if ins.OpCode.Class().IsALU() && ins.OpCode.ALUOp() == asm.Mov && ins.OpCode.Source() == asm.RegSource {
+			ctx[ins.Dst] = ctx[ins.Src]
+		} else if ins.OpCode.Class().IsLoad() || ins.OpCode.Class().IsALU() {
+			ctx[ins.Dst] = false
+		}
+	}
+	if reads == 0 {
+		t.Fatal("found no context reads, so this test is not looking at the arguments")
 	}
 }
