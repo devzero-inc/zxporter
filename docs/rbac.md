@@ -49,11 +49,16 @@ matches nothing. Plus these narrower grants:
 
 | Grant | Why | Code |
 |---|---|---|
-| ConfigMaps `kubeadm-config`, `cluster-autoscaler-status`, `default-mig-parted-config`: `get`, `list`, `watch` | API endpoint, Cluster Autoscaler status, MIG layout. The informers use a `metadata.name` field selector, which is what lets RBAC authorize list/watch against `resourceNames`. No other ConfigMap is readable | `collector/cluster_collector.go`, `collector/cluster_autoscaler_status_collector.go`, `collector/mig_parted_config_collector.go` |
+| ConfigMaps `kubeadm-config`, `cluster-autoscaler-status`, `default-mig-parted-config`: `get`, `list`, `watch` | API endpoint, Cluster Autoscaler status, MIG layout. The informers use a `metadata.name` field selector, which is what lets RBAC authorize list/watch against `resourceNames`. No other ConfigMap is readable, unless `zxporter.customConfigMaps` adds some | `collector/cluster_collector.go`, `collector/cluster_autoscaler_status_collector.go`, `collector/mig_parted_config_collector.go` |
 | Lease `dz-scheduler`: `get` | Finds the active dz-scheduler replica | `collector/scheduler_metrics_collector.go` |
 | `nodes/proxy`: `get` | Kubelet `/stats/summary` fallback for nodes without a nodemon pod | `collector/kubelet_summary_client.go` |
 
 The chart's MIG ConfigMap name follows `zxporter.migPartedConfigMapName`.
+
+The chart value `zxporter.customConfigMaps` (empty by default) adds `get`,
+`list`, `watch` on more ConfigMaps, in roles of their own named
+`devzero-zxporter-custom-configmaps`. [custom-configmaps.md](custom-configmaps.md)
+lists what each kind of rule grants.
 
 **Role `devzero-zxporter-leader-election-role`, in the release namespace:**
 
@@ -96,8 +101,11 @@ step with the cluster. `mode=explicit` or `mode=default` removes both.
   listing Secret metadata would expose every Secret value.
 - **Secret `create`.** Anything that can create a Secret in a namespace can
   create a ServiceAccount token Secret for another ServiceAccount there.
-- **Cluster-wide ConfigMap read.** Other operators' ConfigMaps can hold the
-  cluster token.
+- **Cluster-wide ConfigMap read, by default.** Other operators' ConfigMaps can
+  hold the cluster token. It is granted only when a user asks for it with
+  `zxporter.customConfigMaps` and `allNamespaces: true` or a
+  `namespacePattern`, and even then a ConfigMap that holds a DevZero token is never collected. See
+  [custom-configmaps.md](custom-configmaps.md).
 - **Any write on Deployments, Services, ServiceAccounts, RBAC objects or
   APIServices.** These served a metrics-server bootstrap (an `entrypoint.sh`
   `kubectl apply`) that no longer exists. Removed in chart `0.2.1`.

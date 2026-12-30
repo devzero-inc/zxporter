@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	monitoringv1 "github.com/devzero-inc/zxporter/api/v1"
+	"github.com/devzero-inc/zxporter/internal/collector"
 	"github.com/devzero-inc/zxporter/internal/controller"
 
 	// +kubebuilder:scaffold:imports
@@ -63,6 +64,12 @@ func init() {
 }
 
 func main() {
+	// A local preview for users who opt in to sending ConfigMaps. It must come
+	// before anything that needs a cluster.
+	if len(os.Args) > 1 && os.Args[1] == collector.CustomConfigMapDryRunCommand {
+		os.Exit(collector.RunCustomConfigMapDryRun(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	var metricsAddr string
 	var enableLeaderElection bool
 	var probeAddr string

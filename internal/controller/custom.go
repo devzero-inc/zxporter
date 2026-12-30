@@ -569,7 +569,7 @@ func (c *EnvBasedController) persistClusterTokenToConfigMap(
 	token string,
 ) error {
 	// Get namespace from environment variable or use default
-	namespace := c.podNamespace()
+	namespace := podNamespace()
 	// Get ConfigMap name from environment variable with fallback to default
 	configMapName := os.Getenv("TOKEN_CONFIGMAP_NAME")
 	if configMapName == "" {
@@ -612,7 +612,7 @@ func (c *EnvBasedController) persistClusterTokenToConfigMap(
 // persistClusterTokenToSecret persists the cluster token to a Kubernetes Secret
 func (c *EnvBasedController) persistClusterTokenToSecret(ctx context.Context, token string) error {
 	// Get namespace from environment variable or use default
-	namespace := c.podNamespace()
+	namespace := podNamespace()
 
 	// Get runtime Secret name from environment variable with fallback to default
 	// This is the Secret where exchanged tokens are stored (system-managed)
@@ -700,7 +700,7 @@ func (c *EnvBasedController) tryRecoverStoredClusterToken(ctx context.Context) s
 // readClusterTokenFromSecret reads cluster token from runtime secret
 func (c *EnvBasedController) readClusterTokenFromSecret(ctx context.Context) string {
 	// Get namespace from environment variable or use default
-	namespace := c.podNamespace()
+	namespace := podNamespace()
 
 	// Get runtime Secret name from environment variable with fallback to default
 	runtimeSecretName := os.Getenv("TOKEN_RUNTIME_SECRET_NAME")
@@ -762,7 +762,7 @@ func (c *EnvBasedController) readClusterTokenFromSecret(ctx context.Context) str
 // readClusterTokenFromConfigMap reads cluster token from configmap
 func (c *EnvBasedController) readClusterTokenFromConfigMap(ctx context.Context) string {
 	// Get namespace from environment variable or use default
-	namespace := c.podNamespace()
+	namespace := podNamespace()
 
 	// Get ConfigMap name from environment variable with fallback to default
 	configMapName := os.Getenv("TOKEN_CONFIGMAP_NAME")
@@ -813,7 +813,7 @@ func (c *EnvBasedController) readClusterTokenFromConfigMap(ctx context.Context) 
 }
 
 // podNamespace is the namespace zxporter runs in.
-func (c *EnvBasedController) podNamespace() string {
+func podNamespace() string {
 	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
 		return ns
 	}
