@@ -12,6 +12,7 @@ import (
 	bpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/go-logr/logr/testr"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain lets this test binary be the init process of a VM, which is how
@@ -34,6 +35,11 @@ func TestMain(m *testing.M) {
 	cmd.Env = []string{"BPF_TEST_VM=test", "BPF_TEST_RECEIVE=" + os.Getenv("BPF_TEST_RECEIVE")}
 	out, err := cmd.CombinedOutput()
 	fmt.Printf("%s\nBPF_TEST_RESULT err=%v\n", out, err)
+	// The console sends in the background, and powering off drops what is left: a pass
+	// then reads as a failure. TCSBRK with 1 waits until all of it is out (tcdrain).
+	if err := unix.IoctlSetInt(int(os.Stdout.Fd()), unix.TCSBRK, 1); err != nil {
+		fmt.Printf("draining the console: %v\n", err)
+	}
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
 }
 

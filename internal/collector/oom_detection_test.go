@@ -678,6 +678,7 @@ func replicaSetPod() *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "checkout-7d9f8b6c5-x2x9q",
 			Namespace: "shop",
+			Labels:    map[string]string{podTemplateHashLabel: "7d9f8b6c5"},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "checkout-7d9f8b6c5", UID: "rs-uid",
 				Controller: &isController,
@@ -731,6 +732,13 @@ func TestOOMReconcilerSweep_NamesAReplicaSetPodByTheWorkloadThatControlsIt(t *te
 			wantKind: "Deployment", wantName: "checkout-main",
 		},
 		{
+			name: "a ReplicaSet nothing controls is named after itself",
+			objects: []runtime.Object{&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+				Name: "checkout-7d9f8b6c5", Namespace: "shop", UID: "rs-uid",
+			}}},
+			wantKind: "ReplicaSet", wantName: "checkout-7d9f8b6c5",
+		},
+		{
 			name:     "a ReplicaSet that is gone keeps the name guessed from the ReplicaSet",
 			wantKind: "Deployment", wantName: "checkout",
 		},
@@ -768,6 +776,66 @@ func TestOOMReconcilerSweep_NamesAReplicaSetPodByTheWorkloadThatControlsIt(t *te
 			require.Len(t, published, 1, "the kill is published whether or not its owner can be read")
 			assert.Equal(t, tt.wantKind, published[0].WorkloadKind)
 			assert.Equal(t, tt.wantName, published[0].WorkloadName)
+		})
+	}
+}
+
+// A ReplicaSet's pod is named after a Deployment only when it carries the
+// pod template hash its ReplicaSet's name ends in. A ReplicaSet applied on its
+// own, by hand or by a GitOps tool, keeps its own name: cutting its last
+// "-segment" off names a Deployment that does not exist.
+func TestGetWorkloadInfo_NamesAReplicaSetPodAfterADeploymentOnlyWhenItCarriesTheTemplateHash(t *testing.T) {
+	tests := []struct {
+		name     string
+		rsName   string
+		labels   map[string]string
+		wantKind string
+		wantName string
+	}{
+		{
+			name:     "a Deployment's pod",
+			rsName:   "api-5d8f7c9b4",
+			labels:   map[string]string{"app": "api", podTemplateHashLabel: "5d8f7c9b4"},
+			wantKind: "Deployment", wantName: "api",
+		},
+		{
+			name:     "an Argo Rollout's pod keeps the Deployment name the ReplicaSet's owner corrects",
+			rsName:   "checkout-6b7c8d9f4",
+			labels:   map[string]string{"app": "checkout", rolloutsPodTemplateHashLabel: "6b7c8d9f4"},
+			wantKind: "Deployment", wantName: "checkout",
+		},
+		{
+			name:     "a ReplicaSet of its own with a dash in its name",
+			rsName:   "queue-offline-ca",
+			labels:   map[string]string{"app": "queue-offline-ca"},
+			wantKind: "ReplicaSet", wantName: "queue-offline-ca",
+		},
+		{
+			name:     "a ReplicaSet of its own without a dash in its name",
+			rsName:   "queue",
+			wantKind: "ReplicaSet", wantName: "queue",
+		},
+		{
+			name:     "a template hash its ReplicaSet's name does not end in",
+			rsName:   "queue-offline-ca",
+			labels:   map[string]string{podTemplateHashLabel: "5d8f7c9b4"},
+			wantKind: "ReplicaSet", wantName: "queue-offline-ca",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			isController := true
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: tt.rsName + "-x7k2p", Namespace: "ns", Labels: tt.labels,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: tt.rsName, UID: "rs-uid", Controller: &isController,
+				}},
+			}}
+
+			name, kind := getWorkloadInfo(pod)
+
+			assert.Equal(t, tt.wantKind, kind)
+			assert.Equal(t, tt.wantName, name)
 		})
 	}
 }
@@ -1122,6 +1190,7 @@ func TestPodCollector_RecordsHealthEventsUnderTheWorkloadItsMetricsUse(t *testin
 	tests := []struct {
 		name     string
 		owner    metav1.OwnerReference
+		labels   map[string]string
 		wantKind string
 		wantName string
 	}{
@@ -1138,6 +1207,7 @@ func TestPodCollector_RecordsHealthEventsUnderTheWorkloadItsMetricsUse(t *testin
 		{
 			name:     "a Deployment's pod stays under its Deployment",
 			owner:    metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-5d8f7c9b4", UID: "rs-uid"},
+			labels:   map[string]string{podTemplateHashLabel: "5d8f7c9b4"},
 			wantKind: "Deployment", wantName: "api",
 		},
 	}
@@ -1149,6 +1219,7 @@ func TestPodCollector_RecordsHealthEventsUnderTheWorkloadItsMetricsUse(t *testin
 				return &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: "run-pod-x7k2p", Namespace: "ns", UID: "pod-uid",
+						Labels:          tt.labels,
 						OwnerReferences: []metav1.OwnerReference{owner},
 					},
 					Spec: corev1.PodSpec{
