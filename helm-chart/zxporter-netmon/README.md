@@ -46,7 +46,7 @@ Kubernetes: `>=1.31.0-0`
 | config.clusterToken | string | `""` |  |
 | config.collectorMode | string | `"netfilter"` |  |
 | config.containerPort | int | `9101` |  |
-| config.containerRedMetrics | bool | `false` |  |
+| config.containerRedMetrics | bool | `true` | Measure each container's inbound request rate, errors and latency, for HTTP and gRPC. While it is true, the pod uses `containerRedMetricsResources`, not `resources`. |
 | config.dakrUrl | string | `""` | Sets DAKR_URL. Set: wins over `global.dakrUrl`. Empty: `global.dakrUrl`, else netmon reads DAKR_URL from mainConfigMapName (zxporter's). |
 | config.exportInterval | string | `"60s"` |  |
 | config.logLevel | string | `"info"` |  |
@@ -58,8 +58,8 @@ Kubernetes: `>=1.31.0-0`
 | config.tokenSecretName | string | `"devzero-zxporter-token"` |  |
 | containerRedMetricsResources.limits.cpu | string | `"300m"` |  |
 | containerRedMetricsResources.limits.memory | string | `"384Mi"` |  |
-| containerRedMetricsResources.requests.cpu | string | `"100m"` |  |
-| containerRedMetricsResources.requests.memory | string | `"128Mi"` |  |
+| containerRedMetricsResources.requests.cpu | string | `"50m"` |  |
+| containerRedMetricsResources.requests.memory | string | `"64Mi"` |  |
 | dnsPolicy | string | `"ClusterFirstWithHostNet"` |  |
 | fullnameOverride | string | `""` |  |
 | global.edgeMachines.apiServer | string | `""` |  |
