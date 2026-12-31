@@ -181,3 +181,16 @@ Pod-template annotations: commonAnnotations plus podAnnotations.
 {{- toYaml . }}
 {{- end }}
 {{- end }}
+
+{{/*
+What NOTES.txt prints: a warning when `resources` was customized but is not used. The
+defaults are the chart's own; TestNotesWarnAboutUnusedResources fails if they drift.
+*/}}
+{{- define "zxporter-netmon.notes" -}}
+{{- $defaults := dict "limits" (dict "cpu" "100m" "memory" "128Mi") "requests" (dict "cpu" "50m" "memory" "64Mi") -}}
+{{- if and .Values.config.containerRedMetrics (ne (toJson .Values.resources) (toJson $defaults)) -}}
+WARNING: this release customizes `resources`, which zxporter-netmon does not use while
+request metrics are on, the default. Move those values to `containerRedMetricsResources`,
+or turn request metrics off with `config.containerRedMetrics=false`.
+{{- end }}
+{{- end }}

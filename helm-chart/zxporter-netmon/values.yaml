@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.22"
+  tag: "v0.3.23"
 # -- Pull secrets for the netmon pods, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -64,39 +64,37 @@ resources:
   requests:
     cpu: 50m
     memory: 64Mi
-# Used instead of the block above when config.containerRedMetrics is true. The
-# socket probes add an 8Mi ring buffer, a connection table and a decode loop on
-# every socket call, so the defaults are too tight to run them under: with the
-# feature on, netmon idles at ~98MiB working set / ~66MiB anon RSS before serving
-# any traffic, and the first decodable load on the node OOM-killed it within 26s
-# of a 128Mi limit.
+# Used while config.containerRedMetrics is false.
 #
-# The binary sets GOMEMLIMIT to 0.9 x the memory limit at startup (automemlimit,
-# see cmd/zxporter-netmon/main.go), so the limit is the GC's target and not only
-# the kernel's kill threshold -- which is why raising it was not optional. At
-# 128Mi that target is 115MiB against a ~66MiB idle heap, putting the GC in a
-# permanent collect cycle; at cpu: 100m that throttles the ring-buffer reader
-# into silent kernel-side event drops rather than an OOM kill.
+# containerRedMetricsResources is used instead while it is true, the default. Values set
+# under `resources` do not carry over to it.
 #
-# 384Mi/300m is headroom over the measured idle footprint plus the ~9MiB of BPF
-# maps (which sit outside GOMEMLIMIT), not a measured working set under load.
-# Tighten it once there is load data from a node running the feature.
+# The requests are the same in both, so request metrics reserve nothing more on a node
+# that is already full. They are enough: on an 8-CPU amd64 node kept fully busy by another
+# pod, 6,000 requests a second were counted without loss.
+#
+# The tradeoff: netmon uses 82-95MiB, more than the 64Mi it requests, so when a node runs
+# out of memory it is among the first pods evicted. That was chosen over a request that
+# full nodes have no room for, which would leave them with no netmon at all. If your nodes
+# have room, raise requests.memory to 128Mi.
+#
+# The CPU limit sets how much traffic is counted. At 300m every request was counted up to
+# 20,000 a second for the node; at 40,000 a second 5-11% were missed, which the operator's
+# health reports. At 1 CPU all 75,000 a second were counted.
+#
+# Memory stayed under 100MiB in those tests, with up to 4,000 connections open. The limit
+# is higher because the binary sets GOMEMLIMIT to 0.9 x it at startup, and 128Mi has been
+# seen to OOM-kill netmon once traffic starts.
 #
 # config.tlsCoverage fits in the same envelope: with it on, a node serving 1,500 new
 # HTTPS connections a second stayed under 60MiB for the container, with no events lost.
-#
-# The memory request moves too, unlike in earlier revisions of this chart. A
-# request of 64Mi against a ~98MiB steady-state working set makes netmon the
-# kubelet's first eviction candidate under node memory pressure, since ranking is
-# by usage above request -- so the feature would be reserving nothing and paying
-# for it in restarts.
 containerRedMetricsResources:
   limits:
     cpu: 300m
     memory: 384Mi
   requests:
-    cpu: 100m
-    memory: 128Mi
+    cpu: 50m
+    memory: 64Mi
 nodeSelector: {}
 tolerations:
   - operator: Exists
@@ -129,13 +127,14 @@ config:
   # Name of the Secret containing CLUSTER_TOKEN (created by the zxporter installer).
   # Takes precedence over the token in mainConfigMapName when present.
   tokenSecretName: "devzero-zxporter-token"
-  # Per-container inbound RED metrics from socket probes.
+  # The probes run on every TCP send and receive on the node. An HTTP request costs its
+  # server about 10 microseconds of CPU more, and services at full speed lost 6-12% of
+  # their throughput. A node whose kernel cannot run them reports that and carries on.
+  # While this is false the agent attaches nothing and sends no such metrics.
   #
-  # Off unless switched on deliberately: it attaches kprobes and holds
-  # per-connection state on a DaemonSet that shares every node with the workloads
-  # it measures. Nothing about the chart's default behaviour changes while it is
-  # false -- the agent does not attach the probe and sends no such metrics.
-  containerRedMetrics: false
+  # -- Measure each container's inbound request rate, errors and latency, for HTTP and
+  # gRPC. While it is true, the pod uses `containerRedMetricsResources`, not `resources`.
+  containerRedMetrics: true
   # The socket carries ciphertext, so the agent reads the plaintext where a workload
   # hands it to its TLS library, with uprobes on that library. Workloads are not changed
   # or restarted, and no keys are read. The agent looks for new libraries once a minute;
