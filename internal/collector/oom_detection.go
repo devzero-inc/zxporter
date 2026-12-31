@@ -333,15 +333,16 @@ func cronJobNameFromJobName(jobName string) (string, bool) {
 }
 
 // resolveReplicaSetOwner returns the Deployment or Argo Rollout that controls
-// the pod's ReplicaSet.
+// the pod's ReplicaSet, or the ReplicaSet itself when nothing controls it.
 //
 // getWorkloadInfo names a ReplicaSet's pod after a Deployment by stripping the
 // ReplicaSet's hash suffix, which also names an Argo Rollout's pod as a
 // Deployment, so a kill delivered under it matches no Rollout subscription.
 // The ReplicaSet is matched by UID as well as name, so a later ReplicaSet
 // reusing the name does not claim the pod. ok is false whenever the owner
-// cannot be read (the ReplicaSet is gone, or the read failed): the caller
-// keeps the identity it had rather than drop the kill.
+// cannot be read (the ReplicaSet is gone, or the read failed) or is a kind
+// other than these: the caller keeps the identity it had rather than drop the
+// kill.
 func resolveReplicaSetOwner(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod) (string, string, bool) {
 	ref := metav1.GetControllerOf(pod)
 	if client == nil || ref == nil || ref.Kind != kindReplicaSet {
@@ -356,7 +357,7 @@ func resolveReplicaSetOwner(ctx context.Context, client kubernetes.Interface, po
 	}
 	owner := metav1.GetControllerOf(rs)
 	if owner == nil {
-		return "", "", false
+		return kindReplicaSet, rs.Name, true
 	}
 	gv, err := schema.ParseGroupVersion(owner.APIVersion)
 	if err != nil {
@@ -374,7 +375,8 @@ func resolveReplicaSetOwner(ctx context.Context, client kubernetes.Interface, po
 
 // buildOperatorOOMSnapshot builds the snapshot an OOM kill is delivered to the
 // operator under, naming a CronJob's pod by its CronJob and a ReplicaSet's pod
-// by the Deployment or Argo Rollout that controls it. It fails when a Job
+// by the Deployment or Argo Rollout that controls it, or by the ReplicaSet when
+// nothing controls it. It fails when a Job
 // pod's owner could not be decided; a ReplicaSet pod whose owner cannot be
 // read keeps the name getWorkloadInfo gives it.
 func buildOperatorOOMSnapshot(

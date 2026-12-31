@@ -520,8 +520,22 @@ func (c *PodCollector) AddResource(resource interface{}) error {
 	return nil
 }
 
+// Labels the Deployment controller and Argo Rollouts put on the pods of the
+// ReplicaSets they create. Each holds the hash the ReplicaSet's name ends in.
+const (
+	podTemplateHashLabel         = "pod-template-hash"
+	rolloutsPodTemplateHashLabel = "rollouts-pod-template-hash"
+)
+
 // getWorkloadInfo extracts the top-level workload name and kind from a pod's owner references.
-// For pods owned by ReplicaSets (which are owned by Deployments), it returns the Deployment info.
+//
+// A ReplicaSet's pod is named after the Deployment that created the ReplicaSet,
+// read from the ReplicaSet's name with its "-<pod template hash>" suffix cut
+// off. Only a pod carrying that hash in a pod template hash label is taken to
+// have one: a ReplicaSet applied on its own, by hand or by a GitOps tool, has a
+// name of its own, so its pod is named after the ReplicaSet itself. An Argo
+// Rollout's pod is named as a Deployment too: resolveReplicaSetOwner and the
+// backend correct it from the ReplicaSet's owner.
 func getWorkloadInfo(pod *corev1.Pod) (name, kind string) {
 	if len(pod.OwnerReferences) == 0 {
 		return pod.Name, "Pod"
@@ -530,13 +544,10 @@ func getWorkloadInfo(pod *corev1.Pod) (name, kind string) {
 	owner := pod.OwnerReferences[0]
 	switch owner.Kind {
 	case "ReplicaSet":
-		// ReplicaSets created by Deployments have names like "<deployment>-<hash>"
-		// Strip the hash suffix to get the Deployment name
-		rsName := owner.Name
-		if idx := strings.LastIndex(rsName, "-"); idx > 0 {
-			return rsName[:idx], "Deployment"
+		if name, ok := templateHashOwnerName(pod, owner.Name); ok {
+			return name, "Deployment"
 		}
-		return rsName, "ReplicaSet"
+		return owner.Name, "ReplicaSet"
 	case "StatefulSet":
 		return owner.Name, "StatefulSet"
 	case "DaemonSet":
@@ -546,6 +557,22 @@ func getWorkloadInfo(pod *corev1.Pod) (name, kind string) {
 	default:
 		return owner.Name, owner.Kind
 	}
+}
+
+// templateHashOwnerName returns the ReplicaSet's name without the
+// "-<pod template hash>" suffix its controller appended, when the pod carries
+// that hash.
+func templateHashOwnerName(pod *corev1.Pod, rsName string) (string, bool) {
+	for _, label := range []string{podTemplateHashLabel, rolloutsPodTemplateHashLabel} {
+		hash := pod.Labels[label]
+		if hash == "" {
+			continue
+		}
+		if name, ok := strings.CutSuffix(rsName, "-"+hash); ok && name != "" {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // jobCacheSyncTimeout bounds how long Start waits for the Job cache before it

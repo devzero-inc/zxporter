@@ -82,8 +82,8 @@ var (
 	containerRedMetrics = flag.Bool(
 		"container-red-metrics",
 		false,
-		"Record per-container inbound RED metrics using socket probes. Off by default: "+
-			"it attaches kprobes and holds per-connection state, so it must be switched on deliberately.",
+		"Record per-container inbound RED metrics using socket probes. The Helm chart turns "+
+			"this on unless config.containerRedMetrics is false.",
 	)
 	tlsCoverage = flag.Bool(
 		"tls-coverage",
@@ -595,7 +595,7 @@ func (c *tlsCoverageSync) sync(probe socketProbe) (map[string]string, error) {
 }
 
 // startContainerRedMetrics switches on container RED metrics, returning a stop
-// function. When the feature is off -- which is the default -- it only says so on the
+// function. When the feature is off it only says so on the
 // health report and returns a no-op, so the disabled path touches no kernel state
 // at all.
 func startContainerRedMetrics(
