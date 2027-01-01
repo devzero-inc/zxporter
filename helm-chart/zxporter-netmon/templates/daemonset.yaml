@@ -127,11 +127,7 @@ spec:
             {{- end }}
             # - "-log-level={{ .Values.config.logLevel }}"
           resources:
-            {{- if .Values.config.containerRedMetrics }}
-            {{- toYaml .Values.containerRedMetricsResources | nindent 12 }}
-            {{- else }}
-            {{- toYaml .Values.resources | nindent 12 }}
-            {{- end }}
+            {{- include "zxporter-netmon.containerResources" . | nindent 12 }}
           volumeMounts:
             - name: zxporter-config
               mountPath: /etc/zxporter

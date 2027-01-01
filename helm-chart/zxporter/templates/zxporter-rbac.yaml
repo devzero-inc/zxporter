@@ -401,12 +401,29 @@ rules:
   - list
   - watch
 - apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - mutatingadmissionpolicies
+  - mutatingadmissionpolicybindings
+  - mutatingwebhookconfigurations
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  - validatingwebhookconfigurations
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - analysis.scaleops.sh
   - autoscaling.cast.ai
   - castware.cast.ai
   - live.cast.ai
   - perfectscale.io
   - pod-mutations.cast.ai
+  - runtime.podmotion.komodor.com
+  - sedai.dev
+  - sedai.iac
+  - thoras.ai
   resources:
   - '*'
   verbs:

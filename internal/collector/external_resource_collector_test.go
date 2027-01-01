@@ -318,6 +318,16 @@ func TestRedactExternalResource_StringsByKeyAndURL(t *testing.T) {
 	}
 }
 
+func TestRedactExternalResource_DropsWebhookCABundles(t *testing.T) {
+	object := map[string]interface{}{"webhooks": []interface{}{map[string]interface{}{
+		"name":         "pods.example.com",
+		"clientConfig": map[string]interface{}{"caBundle": "LS0tLS1CRUdJTg==", "service": map[string]interface{}{"name": "hook"}},
+	}}}
+	redactExternalResource(object)
+	assert.Equal(t, map[string]interface{}{"service": map[string]interface{}{"name": "hook"}},
+		object["webhooks"].([]interface{})[0].(map[string]interface{})["clientConfig"])
+}
+
 func TestExternalResourceCollector_FollowsServedKinds(t *testing.T) {
 	h := newExternalHarness(t, withMode("1", "one"))
 	h.serve("v1", "policies", "policies/status")
@@ -349,6 +359,49 @@ func TestExternalResourceCollector_FollowsServedKinds(t *testing.T) {
 	h.serve("v2", "plans")
 	h.refreshWatches()
 	assert.Equal(t, []string{"v2/plans"}, h.watched(), "a version change replaces the watch")
+}
+
+func TestExternalResourceCollector_WatchesOnlyTheListedResourcesOfALimitedGroup(t *testing.T) {
+	h := newExternalHarness(t)
+	h.serve("v1", "policies", "plans")
+	h.only = map[string][]string{testExternalGroup: {"plans"}}
+	h.refreshWatches()
+	assert.Equal(t, []string{"v1/plans"}, h.watched())
+}
+
+func TestExternalResourceCollector_WatchesAdmissionWebhooksAndPoliciesOnly(t *testing.T) {
+	h := newExternalHarness(t)
+	h.groups = externalResourceGroups
+	h.only = externalResourceOnly
+	h.discovery.Resources = []*metav1.APIResourceList{{
+		GroupVersion: "admissionregistration.k8s.io/v1",
+		APIResources: []metav1.APIResource{
+			{Name: "mutatingwebhookconfigurations", Kind: "MutatingWebhookConfiguration", Verbs: watchable},
+			{Name: "validatingwebhookconfigurations", Kind: "ValidatingWebhookConfiguration", Verbs: watchable},
+			{Name: "validatingadmissionpolicies", Kind: "ValidatingAdmissionPolicy", Verbs: watchable},
+			{Name: "validatingadmissionpolicybindings", Kind: "ValidatingAdmissionPolicyBinding", Verbs: watchable},
+		},
+	}, {
+		GroupVersion: "admissionregistration.k8s.io/v1beta1",
+		APIResources: []metav1.APIResource{
+			{Name: "mutatingadmissionpolicies", Kind: "MutatingAdmissionPolicy", Verbs: watchable},
+			{Name: "mutatingadmissionpolicybindings", Kind: "MutatingAdmissionPolicyBinding", Verbs: watchable},
+		},
+	}, {
+		GroupVersion: "storage.k8s.io/v1",
+		APIResources: []metav1.APIResource{{Name: "storageclasses", Kind: "StorageClass", Verbs: watchable}},
+	}}
+	kinds, _, err := h.discover()
+	require.NoError(t, err)
+	resources := []string{}
+	for key := range kinds {
+		resources = append(resources, key.Resource)
+	}
+	assert.ElementsMatch(t, []string{
+		"mutatingwebhookconfigurations", "validatingwebhookconfigurations",
+		"validatingadmissionpolicies", "validatingadmissionpolicybindings",
+		"mutatingadmissionpolicies", "mutatingadmissionpolicybindings",
+	}, resources, "a core group outside the list is not watched")
 }
 
 func TestExternalResourceCollector_ARemovedKindLeavesNoObjectBehind(t *testing.T) {

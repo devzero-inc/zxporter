@@ -215,6 +215,19 @@ rules:
     verbs:
       - get
   - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - mutatingadmissionpolicies
+      - mutatingadmissionpolicybindings
+      - mutatingwebhookconfigurations
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+      - validatingwebhookconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - analysis.scaleops.sh
       - autoscaling.cast.ai
       - castware.cast.ai
@@ -222,7 +235,11 @@ rules:
       - live.cast.ai
       - perfectscale.io
       - pod-mutations.cast.ai
+      - runtime.podmotion.komodor.com
+      - sedai.dev
+      - sedai.iac
       - status.gatekeeper.sh
+      - thoras.ai
     resources:
       - '*'
     verbs:
@@ -953,10 +970,10 @@ metadata:
   name: zxporter-nodemon
   namespace: {{.zxporter_namespace}}
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1043,10 +1060,10 @@ kind: ClusterRole
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1098,10 +1115,10 @@ kind: ClusterRoleBinding
 metadata:
   name: zxporter-nodemon
   labels:
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
@@ -1123,10 +1140,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
 spec:
   updateStrategy:
@@ -1259,10 +1276,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."
@@ -1461,10 +1478,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: dz-platform
     devzero.io/component: zxporter-nodemon
-    helm.sh/chart: zxporter-nodemon-0.3.24
+    helm.sh/chart: zxporter-nodemon-0.3.25
     app.kubernetes.io/name: zxporter-nodemon
     app.kubernetes.io/instance: zxporter-nodemon-gpu-default-runtime
-    app.kubernetes.io/version: "0.3.24"
+    app.kubernetes.io/version: "0.3.25"
     app.kubernetes.io/managed-by: Helm
   annotations:
     ignore-check.kube-linter.io/privileged-container: "This daemon set needs to run DCGM Exporter as privileged to access the GPU metrics."

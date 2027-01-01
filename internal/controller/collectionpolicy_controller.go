@@ -372,7 +372,8 @@ func (c PolicyConfig) String() string {
 
 // External resource groups (optional), collected without interpreting them.
 // Keep in step with externalResourceGroups in the collector package.
-// +kubebuilder:rbac:groups=analysis.scaleops.sh;autoscaling.cast.ai;castware.cast.ai;live.cast.ai;perfectscale.io;pod-mutations.cast.ai,resources=*,verbs=get;list;watch
+// +kubebuilder:rbac:groups=analysis.scaleops.sh;autoscaling.cast.ai;castware.cast.ai;live.cast.ai;perfectscale.io;pod-mutations.cast.ai;runtime.podmotion.komodor.com;sedai.dev;sedai.iac;thoras.ai,resources=*,verbs=get;list;watch
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations;validatingwebhookconfigurations;mutatingadmissionpolicies;mutatingadmissionpolicybindings;validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=get;list;watch
 
 // FluxCD GitOps sources, reconcilers and notification kinds (optional - only
 // if Flux installed). image.toolkit.fluxcd.io is the image-reflector/

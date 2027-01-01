@@ -183,14 +183,99 @@ Pod-template annotations: commonAnnotations plus podAnnotations.
 {{- end }}
 
 {{/*
-What NOTES.txt prints: a warning when `resources` was customized but is not used. The
-defaults are the chart's own; TestNotesWarnAboutUnusedResources fails if they drift.
+The chart's own defaults for `resources` and `containerRedMetricsResources`.
+TestNotesExplainHowCustomResourcesAreUsed fails if they drift from values.yaml.
+*/}}
+{{- define "zxporter-netmon.resourcesDefaults" -}}
+{{- toJson (dict "limits" (dict "cpu" "100m" "memory" "128Mi") "requests" (dict "cpu" "50m" "memory" "64Mi")) -}}
+{{- end }}
+{{- define "zxporter-netmon.redMetricsResourcesDefaults" -}}
+{{- toJson (dict "limits" (dict "cpu" "300m" "memory" "384Mi") "requests" (dict "cpu" "50m" "memory" "64Mi")) -}}
+{{- end }}
+
+{{/*
+True when `resources` was customized and request metrics are on, so the pod's
+resources are merged from both blocks (see zxporter-netmon.containerResources).
+*/}}
+{{- define "zxporter-netmon.mergesResources" -}}
+{{- if and .Values.config.containerRedMetrics
+      (ne (toJson .Values.resources) (include "zxporter-netmon.resourcesDefaults" .))
+      (eq (toJson .Values.containerRedMetricsResources) (include "zxporter-netmon.redMetricsResourcesDefaults" .)) -}}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+A Kubernetes quantity ("300m", "1", "384Mi", "1Gi", "1e3") as a plain number, or
+empty when it cannot be read.
+*/}}
+{{- define "zxporter-netmon.quantityValue" -}}
+{{- $s := toString . | trim -}}
+{{- $num := regexFind "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?" $s -}}
+{{- $suffix := trimPrefix $num $s -}}
+{{- $mult := dict "" 1.0 "m" 0.001 "k" 1000.0 "M" 1000000.0 "G" 1000000000.0 "T" 1000000000000.0 "Ki" 1024.0 "Mi" 1048576.0 "Gi" 1073741824.0 "Ti" 1099511627776.0 -}}
+{{- if and $num (hasKey $mult $suffix) -}}
+{{- mulf (float64 $num) (get $mult $suffix) -}}
+{{- end }}
+{{- end }}
+
+{{/*
+The netmon container's resources.
+
+With request metrics off: `resources`.
+
+With request metrics on: `containerRedMetricsResources`, except when only
+`resources` was customized. Then each value is the higher of the two blocks, so
+an upgrade to a chart with request metrics on by default never lowers a limit or
+request a release raised under `resources` (Argo CD shows no NOTES.txt to warn
+about it), and never drops below what request metrics need. A value that cannot
+be compared, or that only `resources` sets, is taken from `resources`.
+*/}}
+{{- define "zxporter-netmon.containerResources" -}}
+{{- if not .Values.config.containerRedMetrics -}}
+{{- toYaml .Values.resources }}
+{{- else if not (include "zxporter-netmon.mergesResources" .) -}}
+{{- toYaml .Values.containerRedMetricsResources }}
+{{- else -}}
+{{- $out := deepCopy (.Values.containerRedMetricsResources | default dict) -}}
+{{- range $section, $mine := (.Values.resources | default dict) -}}
+{{- if and (has $section (list "limits" "requests")) (kindIs "map" $mine) -}}
+{{- $merged := deepCopy (get $out $section | default dict) -}}
+{{- range $name, $value := $mine -}}
+{{- if not (hasKey $merged $name) -}}
+{{- $_ := set $merged $name $value -}}
+{{- else -}}
+{{- $a := include "zxporter-netmon.quantityValue" $value -}}
+{{- $b := include "zxporter-netmon.quantityValue" (get $merged $name) -}}
+{{- if or (not $a) (not $b) (gt (float64 $a) (float64 $b)) -}}
+{{- $_ := set $merged $name $value -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $out $section $merged -}}
+{{- else if not (hasKey $out $section) -}}
+{{- $_ := set $out $section $mine -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $out }}
+{{- end -}}
+{{- end }}
+
+{{/*
+What NOTES.txt prints: how a customized `resources` is used while request
+metrics are on, the default.
 */}}
 {{- define "zxporter-netmon.notes" -}}
-{{- $defaults := dict "limits" (dict "cpu" "100m" "memory" "128Mi") "requests" (dict "cpu" "50m" "memory" "64Mi") -}}
-{{- if and .Values.config.containerRedMetrics (ne (toJson .Values.resources) (toJson $defaults)) -}}
-WARNING: this release customizes `resources`, which zxporter-netmon does not use while
-request metrics are on, the default. Move those values to `containerRedMetricsResources`,
-or turn request metrics off with `config.containerRedMetrics=false`.
+{{- if and .Values.config.containerRedMetrics (ne (toJson .Values.resources) (include "zxporter-netmon.resourcesDefaults" .)) -}}
+{{- if include "zxporter-netmon.mergesResources" . -}}
+NOTE: this release customizes `resources`. While request metrics are on, the default,
+zxporter-netmon uses the higher of each value in `resources` and
+`containerRedMetricsResources`. To set them exactly, set `containerRedMetricsResources`.
+{{- else -}}
+WARNING: this release customizes both `resources` and `containerRedMetricsResources`.
+While request metrics are on, the default, only `containerRedMetricsResources` is used.
+{{- end }}
+To use `resources` alone, turn request metrics off with `config.containerRedMetrics=false`,
+and `config.tlsCoverage=false` too if it is on: TLS coverage needs request metrics.
 {{- end }}
 {{- end }}

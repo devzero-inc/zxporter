@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
   # -- Image tag. The release sets it to the version being released.
   # @default -- the released version, v-prefixed
-  tag: "v0.3.24"
+  tag: "v0.3.25"
 # -- Pull secrets for the netmon pods, merged with `global.imagePullSecrets`
 # and deduplicated. Entries are secret names or `{name: ...}` objects.
 imagePullSecrets: []
@@ -66,8 +66,12 @@ resources:
     memory: 64Mi
 # Used while config.containerRedMetrics is false.
 #
-# containerRedMetricsResources is used instead while it is true, the default. Values set
-# under `resources` do not carry over to it.
+# containerRedMetricsResources is used instead while it is true, the default. If you
+# customize `resources` but leave containerRedMetricsResources at its defaults, the pod
+# gets the higher of each value in the two, so an upgrade never lowers a limit you raised
+# here. To set the resources exactly while request metrics are on, set
+# containerRedMetricsResources. To turn request metrics off, also turn config.tlsCoverage
+# off if it is on: TLS coverage needs request metrics.
 #
 # The requests are the same in both, so request metrics reserve nothing more on a node
 # that is already full. They are enough: on an 8-CPU amd64 node kept fully busy by another
@@ -133,7 +137,7 @@ config:
   # While this is false the agent attaches nothing and sends no such metrics.
   #
   # -- Measure each container's inbound request rate, errors and latency, for HTTP and
-  # gRPC. While it is true, the pod uses `containerRedMetricsResources`, not `resources`.
+  # gRPC. While it is true, the pod uses `containerRedMetricsResources`; a customized `resources` still raises it (see values.yaml). To turn it off, also turn `config.tlsCoverage` off.
   containerRedMetrics: true
   # The socket carries ciphertext, so the agent reads the plaintext where a workload
   # hands it to its TLS library, with uprobes on that library. Workloads are not changed

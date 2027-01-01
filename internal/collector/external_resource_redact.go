@@ -34,6 +34,8 @@ var urlCredentials = regexp.MustCompile(`://[^/?#\s@]+@(sha256:[0-9a-f]{64})?`)
 //   - strings and numbers under a key that names a credential, also in a list.
 //     An object under such a key (secretKeyRef: {name, key}) is walked as usual.
 //   - the user and password, or the token, of a URL, whatever its key.
+//   - every caBundle: a webhook's CA certificate, which says nothing about
+//     what the webhook does and is most of its size.
 //
 // It works on shapes and key names, so it holds for kinds added later.
 func redactExternalResource(object map[string]interface{}) {
@@ -44,6 +46,7 @@ func redactExternalResource(object map[string]interface{}) {
 func redactValues(data interface{}) {
 	switch v := data.(type) {
 	case map[string]interface{}:
+		delete(v, "caBundle")
 		if isJSONPatchOperation(v) {
 			if _, ok := v["value"]; ok {
 				v["value"] = redactedValue
