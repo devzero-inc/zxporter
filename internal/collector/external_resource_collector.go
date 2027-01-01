@@ -49,15 +49,32 @@ const (
 )
 
 // externalResourceGroups are the API groups whose objects are collected as they
-// are, every kind and version included. Each one needs a matching rule in the
-// ClusterRole (the kubebuilder marker in the controller, and the Helm chart).
+// are, every kind and version included unless externalResourceOnly limits the
+// group. Each one needs a matching rule in the ClusterRole (the kubebuilder
+// marker in the controller, and the Helm chart).
 var externalResourceGroups = []string{
+	"admissionregistration.k8s.io",
 	"analysis.scaleops.sh",
 	"autoscaling.cast.ai",
 	"castware.cast.ai",
 	"live.cast.ai",
 	"perfectscale.io",
 	"pod-mutations.cast.ai",
+	"runtime.podmotion.komodor.com",
+	"sedai.dev",
+	"sedai.iac",
+	"thoras.ai",
+}
+
+// externalResourceOnly limits a group of externalResourceGroups to the listed
+// resources. Admission webhooks and policies show what rewrites or refuses
+// objects on their way into the cluster; a policy acts only through a binding.
+var externalResourceOnly = map[string][]string{
+	"admissionregistration.k8s.io": {
+		"mutatingwebhookconfigurations", "validatingwebhookconfigurations",
+		"mutatingadmissionpolicies", "mutatingadmissionpolicybindings",
+		"validatingadmissionpolicies", "validatingadmissionpolicybindings",
+	},
 }
 
 // externalKind is one served kind of an external resource group.
@@ -93,6 +110,8 @@ type ExternalResourceCollector struct {
 	dynamicClient   dynamic.Interface
 	discoveryClient discovery.DiscoveryInterface
 	groups          []string
+	// only limits a group to the listed resources, as externalResourceOnly.
+	only map[string][]string
 	// namespaces limits namespaced objects when it is not empty, and
 	// excludedNamespaces always does. Cluster-scoped objects are unaffected.
 	namespaces         []string
@@ -141,6 +160,7 @@ func NewExternalResourceCollector(
 		dynamicClient:      dynamicClient,
 		discoveryClient:    discoveryClient,
 		groups:             externalResourceGroups,
+		only:               externalResourceOnly,
 		namespaces:         namespaces,
 		excludedNamespaces: excludedNamespaces,
 		batchChan:          batchChan,
@@ -232,6 +252,9 @@ func (c *ExternalResourceCollector) discover() (
 			for _, r := range list.APIResources {
 				if strings.Contains(r.Name, "/") || // a subresource
 					!slices.Contains(r.Verbs, "list") || !slices.Contains(r.Verbs, "watch") {
+					continue
+				}
+				if only, limited := c.only[group.Name]; limited && !slices.Contains(only, r.Name) {
 					continue
 				}
 				key := schema.GroupResource{Group: group.Name, Resource: r.Name}
